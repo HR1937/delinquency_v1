@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
 import { app } from '../../src/index';
 import { db } from '../../src/db/client';
-import { loans, callbacks, stateChangeLog, operatorSessions, callAttempts, smsMessages } from '../../src/db/schema';
+import { loans, callbacks, scheduledJobs, stateChangeLog, operatorSessions, callAttempts, smsMessages } from '../../src/db/schema';
 import { eq, inArray } from 'drizzle-orm';
 import { config } from '../../src/config';
 import { safeCompare } from '../../src/utils/security';
@@ -31,6 +31,7 @@ describe('Phase 5: Provider Integration Readiness, Security Validation & Supervi
 
   afterAll(async () => {
     if (createdCallbackIds.length > 0) {
+      await db.delete(scheduledJobs).where(inArray(scheduledJobs.callbackId, createdCallbackIds));
       await db.delete(callbacks).where(inArray(callbacks.id, createdCallbackIds));
     }
     if (createdSessionTokens.length > 0) {
@@ -234,22 +235,22 @@ describe('Phase 5: Provider Integration Readiness, Security Validation & Supervi
       expect(res4.status).toBe(200);
     });
 
-    it('A2.2: Rejects public tunnel access to management endpoints with HTTP 403 FORBIDDEN_PUBLIC_TUNNEL_ACCESS', async () => {
-      // Rejects accounts read over simulated tunnel
+    it('A2.2: Allows owner-requested public PoC access to management endpoints with HTTP 200', async () => {
+      // Public PoC accounts are accessible without operator credentials.
       const res1 = await app.request('/api/v1/accounts', {
         headers: { 'ngrok-trace-id': 'tunnel-probe-1' }
       });
-      expect(res1.status).toBe(403);
+      expect(res1.status).toBe(200);
       const data1 = await res1.json() as any;
-      expect(data1.error).toBe('FORBIDDEN_PUBLIC_TUNNEL_ACCESS');
+      expect(data1.error).toBeUndefined();
 
-      // Rejects dashboard summary read over forwarded host
+      // Public PoC summary is accessible through the forwarded host.
       const res2 = await app.request('/api/v1/dashboard/summary', {
         headers: { 'x-forwarded-host': 'api.external-tunnel.ngrok.app' }
       });
-      expect(res2.status).toBe(403);
+      expect(res2.status).toBe(200);
       const data2 = await res2.json() as any;
-      expect(data2.error).toBe('FORBIDDEN_PUBLIC_TUNNEL_ACCESS');
+      expect(data2.error).toBeUndefined();
     });
 
     it('A2.3: POST /api/v1/auth/login confirms operator login is retired and local console is directly active', async () => {

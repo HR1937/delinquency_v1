@@ -19,7 +19,9 @@ import {
   providerWebhookEvents,
   stateChangeLog,
   eligibilityEvaluations,
-  qaSimulationRuns
+  qaSimulationRuns,
+  conversationSessions,
+  complianceEvents
 } from '../src/db/schema';
 import { inArray } from 'drizzle-orm';
 
@@ -81,6 +83,7 @@ export function assertNotProtectedDatabase(databaseUrl?: string) {
  * Cleanly deletes all test-created loans and their child records in exact reverse foreign key order.
  */
 export async function cleanupTestLoans(loanIds: string[], campaignIds: string[] = []) {
+  assertDisposableTestDatabase();
   if (loanIds.length === 0 && campaignIds.length === 0) return;
 
   if (loanIds.length > 0) {
@@ -101,6 +104,8 @@ export async function cleanupTestLoans(loanIds: string[], campaignIds: string[] 
     await db.delete(stateChangeLog).where(inArray(stateChangeLog.loanId, loanIds));
     await db.delete(smsMessages).where(inArray(smsMessages.loanId, loanIds));
     await db.delete(scheduledJobs).where(inArray(scheduledJobs.loanId, loanIds));
+    await db.delete(conversationSessions).where(inArray(conversationSessions.loanId, loanIds));
+    await db.delete(complianceEvents).where(inArray(complianceEvents.loanId, loanIds));
     await db.delete(humanEscalations).where(inArray(humanEscalations.loanId, loanIds));
     await db.delete(callbacks).where(inArray(callbacks.loanId, loanIds));
     await db.delete(ptpCommitments).where(inArray(ptpCommitments.loanId, loanIds));

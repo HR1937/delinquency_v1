@@ -252,3 +252,22 @@ describe('RetryPolicy Unit Tests', () => {
     expect(outcome.shouldRetry).toBe(false);
   });
 });
+
+
+describe('Scoped team telephone authorization', () => {
+  const context: PreDialContext = {...baseContext,channel:'telephone',isBrowserTest:true,loan:{...baseContext.loan,recordPurpose:'browser_test'},phone:{...baseContext.phone,isHygieneVerified:false,tcpaConsent:false}};
+  test('ordinary workspace accounts remain excluded from telephone dispatch',()=>{
+    expect(PreDialGate.evaluate(context).eligible).toBe(false);
+  });
+  test('trusted owner authorization passes the complete gate without changing stored consent',()=>{
+    expect(PreDialGate.evaluate({...context,isOwnerAuthorizedTelephoneTest:true}).eligible).toBe(true);
+    expect(context.phone.tcpaConsent).toBe(false);
+    expect(context.phone.isHygieneVerified).toBe(false);
+  });
+  test('owner authorization cannot bypass DNC, scope or cooldown',()=>{
+    const authorized={...context,isOwnerAuthorizedTelephoneTest:true};
+    expect(PreDialGate.evaluate({...authorized,accountDnc:true}).eligible).toBe(false);
+    expect(PreDialGate.evaluate({...authorized,loan:{...authorized.loan,dpd:65}}).eligible).toBe(false);
+    expect(PreDialGate.evaluate({...authorized,recentCallAttempts:[{id:'recent',initiatedAt:new Date(),isTechnicalFailure:false}]}).eligible).toBe(false);
+  });
+});

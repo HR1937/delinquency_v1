@@ -45,7 +45,7 @@ export class PreDialGate {
       () => checkC6Timezone(ctx),
       () => checkC7CallingWindow(ctx, now),
       () => checkC8Pcw(ctx, now),
-      () => checkC9V1Restrictions(ctx),
+      () => checkC9V1Restrictions(ctx, now),
       () => checkC10CooldownAndCaps(ctx, now),
       () => checkC11PendingCallback(ctx, now),
       () => checkC12Capacity(ctx)

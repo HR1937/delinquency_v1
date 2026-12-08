@@ -18,7 +18,9 @@ import {
   humanEscalations,
   ptpCommitments,
   qaScenarioBatches,
-  stateChangeLog
+  stateChangeLog,
+  scheduledJobs,
+  conversationSessions
 } from '../../src/db/schema';
 import { eq, and, sql } from 'drizzle-orm';
 import { seedDatabase } from '../../src/db/seed';
@@ -44,6 +46,8 @@ describe('Phase 2: Visible Operations Console, Campaigns, Contacts, and QA Scena
       ])
     });
     for (const tc of testCamps) {
+      await db.delete(scheduledJobs).where(eq(scheduledJobs.campaignId, tc.id));
+      await db.update(conversationSessions).set({campaignId:null}).where(eq(conversationSessions.campaignId,tc.id));
       await db.update(loans).set({ campaignId: null }).where(eq(loans.campaignId, tc.id));
       await db.delete(eligibilityEvaluations).where(eq(eligibilityEvaluations.campaignId, tc.id));
       await db.delete(campaignMembershipAudit).where(eq(campaignMembershipAudit.campaignId, tc.id));

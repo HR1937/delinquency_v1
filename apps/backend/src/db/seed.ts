@@ -13,6 +13,8 @@ import { config } from '../config';
 import { eq, and } from 'drizzle-orm';
 
 export async function seedDatabase() {
+  const databaseName = new URL(config.DATABASE_URL).pathname;
+  if (!/(?:_test|_disposable|tmp_test)/i.test(databaseName) || process.env.TEST_DISPOSABLE_DB_OPT_IN !== 'true') throw new Error('Seed data is restricted to an explicitly opted-in disposable database.');
   console.log('Starting idempotent purposeful seed...');
 
   // ─── 1. THREE PURPOSEFUL CAMPAIGNS ──────────────────────────────────────────

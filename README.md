@@ -1,78 +1,54 @@
-# Early-Stage Delinquency AI Voice Agent — Operations & Development Guide
+# Early-Stage Delinquency Mortgage Operations
 
-## Project Overview
-This project is an **early-stage delinquency outbound AI voice agent PoC** (1–59 DPD) with an enterprise servicing workflow:
-- **Backend:** Bun + Hono + TypeScript
-- **Database:** PostgreSQL (with Drizzle ORM)
-- **Voice AI:** Vapi API + Webhooks
-- **Telephony & SMS:** Twilio Voice & Messaging API
-- **Frontend Console:** React + Vite + TypeScript (Enterprise Servicing Console)
+Bun/Hono/PostgreSQL backend and React/Vite operator console, with Vapi conversations, telephone/SMS adapters, staff handoff, and servicing outcome records.
 
----
+## Shared repository and two-laptop workflow
 
-## 1. Quick Start
+Full project: https://github.com/HR1937/delinquency_v1.git (`main`). Laptop 1 uses HR1937; laptop 2 uses collaborator DHRUV-PATEL1937. Read [AGENTS.md](AGENTS.md) before modifying files. Fetch/synchronize before coding; test, commit, synchronize again, push and verify after each task. The active laptop's local content wins conflicting hunks while non-conflicting incoming work is preserved. Do not routinely force-push or discard local work.
 
-### Prerequisites
-- [Bun](https://bun.sh/) `v1.3.14+`
-- [Node.js](https://nodejs.org/) `v20+`
-- PostgreSQL service running on `localhost:5432`
+The separate frontend-only deployment repository is https://github.com/DHRUV-PATEL1937/CompFront. It is not the full project's origin.
 
-### Setup & Run
-```bash
-# 1. Install all monorepo dependencies
-bun install
+## Set up a fresh clone
 
-# 2. Configure .env (already populated with PoC credentials)
-cp .env.example .env # (or inspect current .env)
-
-# 3. Apply database schema and seed 30 test loan accounts
-bun run --cwd apps/backend db:push --force
-bun run --cwd apps/backend db:seed
-
-# 4. Run automated test suite
-bun test apps/backend/tests/unit/
-
-# 5. Start backend development server (Port 3000)
-bun run --cwd apps/backend dev
-
-# 6. Start frontend operations console (Port 5173)
-bun run --cwd apps/frontend dev
+```sh
+git clone https://github.com/HR1937/delinquency_v1.git out-intern-delinquency-proj2
+cd out-intern-delinquency-proj2
+bun install --frozen-lockfile
 ```
 
----
+Privately copy the working root `.env` from the other laptop into this project root. Do not commit it or overwrite an existing local `.env`. Alternatively start with `.env.example` and configure real values privately. Runtime uses the shared Neon database; pulling Git does not copy databases and no database restore is needed when using that same connection.
 
-## 2. Pre-Dial Deterministic Eligibility Gate (12 Categories)
-All 12 checks run deterministically before every dial:
-1. `C1_CAMPAIGN_SCOPE`: 1–59 Days Past Due within active campaign parameters
-2. `C2a_HARD_EXCLUSION`: Immediate block on Bankruptcy, Litigation, or Deceased
-3. `C2b_LOSS_MITIGATION`: Excluded from early dialer; routed to Loss Mitigation queue
-4. `C2c_ACTIVE_DISPUTE`: Automated contact suppressed; routed to human research
-5. `C3_DNC`: Enforces both account-level and number-level Do-Not-Call suppression
-6. `C4_PHONE_HYGIENE`: Requires validated line type and hygiene verification
-7. `C5_TCPA_CONSENT`: Mobile autodial strictly requires documented express consent
-8. `C6_TIMEZONE`: Verified IANA borrower timezone (fails closed if missing/invalid)
-9. `C7_CALLING_WINDOW`: Legal calling window between 08:00 and 21:00 borrower local time
-10. `C8_PREFERRED_CONTACT_WINDOW`: Respects borrower-requested contact windows
-11. `C9_V1_RESTRICTIONS`: Temporal no-call restrictions captured from previous calls
-12. `C10_COOLDOWN_CAPS`: Enforces minimum 4-hour cooldown and attempt caps (N=3)
-13. `C11_CALLBACK`: Defers if a scheduled callback is pending in the future
-14. `C12_CAPACITY`: Enforces pacing limits on concurrent calls
+Start the backend in one terminal:
 
----
-
-## 3. Synchronizing the Vapi Assistant Prompt
-The versioned prompt is located at `docs/VAPI_SYSTEM_PROMPT.md`.
-```bash
-# Preview changes (Dry run)
-bun run docs/scripts/sync-vapi-prompt.ts
-
-# Apply changes to the live Vapi assistant (verified name: "Borrower Delinquency")
-bun run docs/scripts/sync-vapi-prompt.ts --confirm
+```sh
+bun run dev:backend
 ```
 
----
+Start the frontend in a second terminal at the same project root:
 
-## 4. Safety Interlock
-To protect against unauthorized outbound calls during testing:
-- Outbound voice dials and SMS messages are restricted to `ALLOWED_TEST_DESTINATIONS` (`+919328234331`, `+916353191726`).
-- Any attempt to dial an unverified number outside this allow-list fails immediately with `SAFETY_INTERLOCK`.
+```sh
+bun run dev:frontend
+```
+
+Console: http://localhost:5173. API: http://localhost:3000. Hosted frontend: https://deliquency.vercel.app. The owner explicitly requested public PoC console access with no operator login; Vapi/Twilio provider authentication is separate. The HTTPS backend URL is supplied by the active laptop's ngrok tunnel. Configure ngrok credentials locally, verify the current public URL and avoid running two competing tunnels for the same reserved domain. Backend/provider secrets stay on the backend and must not enter frontend bundles.
+
+## Database and test configuration
+
+Keep the existing ignored `.env`. Apply additive migrations only after inspecting the target connection (`bun run db:migrate`). Never seed/reset the shared runtime database, force schema pushes, or restore with `--clean` without a specific authorized task. The old 35 imported loans retain seeded/generated reference provenance; they are not genuine operational mortgages. The unified prototype workspace uses separately generated accounts while preserving that provenance.
+
+For tests, copy `.env.test.example` to a new root `.env.test`, configure a disposable LOCAL PostgreSQL database/password, and leave live provider credentials blank. Do not point it at Neon. Preserve an existing correctly configured `.env.test`; root `.env.test` is canonical, and the older apps/backend/.env.test is not needed for current root test commands. Both actual files are ignored.
+
+```sh
+bun run test:workflows
+bun run test:frontend
+bun run test
+bun run build
+```
+
+The suite is not fully green: the 7 December full run was317 passing/38 failing, with92 focused workflow tests and13 frontend tests passing. See the progress record for actual subsequent runs rather than treating older handoff files as current evidence. A browser/audio call and delivered payment-information SMS were previously verified; a real two-person human conference and external servicing-platform delivery remain unverified. Payment-information pages collect no funds. Running tests or pulling code does not authorize paid calls or SMS.
+
+## Local-only files
+
+Transfer root `.env` privately. Root `.env.test` is optional and laptop-specific; preferably create it from the tracked placeholder template. Install ngrok/Bun/PostgreSQL as needed on each laptop; do not copy node_modules, dist, logs, .cache, access tokens or database dumps into Git. No live environment files are committed.
+
+Current evidence and remaining work: [project progress](docs/RESUMPTION_PROGRESS_2026-11-26.md), [external dependencies](docs/REMAINING_EXTERNAL_DEPENDENCIES.md), and [original specification](docs/original-spec.pdf). Earlier checkpoint/handoff files are historical; later progress entries supersede them.

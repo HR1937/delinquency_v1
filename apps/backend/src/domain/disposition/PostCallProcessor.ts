@@ -12,23 +12,27 @@ import {
   servicingOutbox,
   phoneNumbers
 } from '../../db/schema';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import type { StructuredOutcome } from '@delinquency/contracts';
 import { DispositionEnum } from '@delinquency/contracts';
 import { sanitizePayload, sanitizeText } from '../../utils/sanitizer';
 
 export class PostCallProcessor {
   static async process(callAttemptId: string, rawOutcome: StructuredOutcome) {
+    return db.transaction(async tx => {
+    await tx.execute(sql`SELECT id FROM call_attempts WHERE id = ${callAttemptId} FOR UPDATE`);
+    const already = await tx.query.servicingOutbox.findFirst({where:(o,{eq})=>eq(o.callAttemptId,callAttemptId)});
+    if (already) return {success:true,servicingPayload:already.payload,duplicate:true};
     // Sanitize outcome payload before any database writes or state transitions
     const outcome = sanitizePayload(rawOutcome) as StructuredOutcome;
-    const attempt = await db.query.callAttempts.findFirst({
+    const attempt = await tx.query.callAttempts.findFirst({
       where: (a, { eq }) => eq(a.id, callAttemptId)
     });
     if (!attempt) {
       throw new Error(`Call attempt ${callAttemptId} not found`);
     }
 
-    const loan = await db.query.loans.findFirst({
+    const loan = await tx.query.loans.findFirst({
       where: (l, { eq }) => eq(l.id, attempt.loanId)
     });
     if (!loan) {
@@ -38,7 +42,7 @@ export class PostCallProcessor {
     const now = new Date();
 
     // 1. Update call_attempts record with final disposition & structured outcome
-    await db.update(callAttempts).set({
+    await tx.update(callAttempts).set({
       disposition: outcome.disposition,
       isRightPartyContact: outcome.rpc,
       structuredOutcome: outcome as any,
@@ -50,7 +54,7 @@ export class PostCallProcessor {
 
     // 2. State change log helper
     const logStateChange = async (fieldName: string, prevVal: any, newVal: any) => {
-      await db.insert(stateChangeLog).values({
+      await tx.insert(stateChangeLog).values({
         loanId: loan.id,
         callAttemptId,
         fieldName,
@@ -63,11 +67,11 @@ export class PostCallProcessor {
 
     // 3. Handle PTP (idempotent: check if already exists for this callAttemptId)
     if (outcome.ptpAmount && outcome.ptpDate) {
-      const existingPtp = await db.query.ptpCommitments.findFirst({
+      const existingPtp = await tx.query.ptpCommitments.findFirst({
         where: (p, { eq }) => eq(p.callAttemptId, callAttemptId)
       });
       if (!existingPtp) {
-        await db.insert(ptpCommitments).values({
+        await tx.insert(ptpCommitments).values({
           callAttemptId,
           loanId: loan.id,
           amount: outcome.ptpAmount.toFixed(2),
@@ -83,11 +87,11 @@ export class PostCallProcessor {
 
     // 4. Handle DNC (idempotent)
     if (outcome.dnc) {
-      const existingDnc = await db.query.dncRecords.findFirst({
+      const existingDnc = await tx.query.dncRecords.findFirst({
         where: (d, { eq }) => eq(d.sourceCallAttemptId, callAttemptId)
       });
       if (!existingDnc) {
-        await db.insert(dncRecords).values({
+        await tx.insert(dncRecords).values({
           loanId: loan.id,
           phoneNumberId: attempt.phoneNumberId,
           scope: outcome.dnc.scope,
@@ -102,11 +106,11 @@ export class PostCallProcessor {
 
     // 5. Handle v1 restriction (idempotent)
     if (outcome.v1Restriction) {
-      const existingV1 = await db.query.v1Restrictions.findFirst({
+      const existingV1 = await tx.query.v1Restrictions.findFirst({
         where: (v, { eq }) => eq(v.sourceCallAttemptId, callAttemptId)
       });
       if (!existingV1) {
-        await db.insert(v1Restrictions).values({
+        await tx.insert(v1Restrictions).values({
           loanId: loan.id,
           phoneNumberId: attempt.phoneNumberId,
           sourceCallAttemptId: callAttemptId,
@@ -122,20 +126,22 @@ export class PostCallProcessor {
 
     // 6. Handle borrower callback & create corresponding scheduled_jobs record (idempotent)
     if (outcome.v2Callback || outcome.disposition === DispositionEnum.RPC_CALLBACK_REQUESTED) {
-      const existingCb = await db.query.callbacks.findFirst({
+      const existingCb = await tx.query.callbacks.findFirst({
         where: (cb, { eq }) => eq(cb.sourceCallAttemptId, callAttemptId)
       });
 
+      let callbackId = existingCb?.id;
       const requestedAt = outcome.v2Callback?.requestedAt ? new Date(outcome.v2Callback.requestedAt) : now;
       const scheduledDatetime = outcome.v2Callback?.scheduledFor
         ? new Date(outcome.v2Callback.scheduledFor)
-        : new Date(now.getTime() + 24 * 3600000);
+        : null;
+      if (!scheduledDatetime || !Number.isFinite(scheduledDatetime.getTime())) throw new Error('Borrower callback needs an explicitly recorded valid due time.');
       const timezone = outcome.v2Callback?.timezone || outcome.callbackTimezone || 'America/New_York';
       const rawNote = outcome.v2Callback?.humanReadableNote || outcome.notes?.reasonSummary || 'Borrower requested callback via verified call outcome';
       const note = sanitizeText(rawNote);
 
       if (!existingCb) {
-        const [cbRecord] = await db.insert(callbacks).values({
+        const [cbRecord] = await tx.insert(callbacks).values({
           loanId: loan.id,
           phoneNumberId: attempt.phoneNumberId,
           sourceCallAttemptId: callAttemptId,
@@ -146,16 +152,17 @@ export class PostCallProcessor {
           humanReadableNote: note,
           status: 'scheduled'
         }).returning();
+        callbackId = cbRecord.id;
         await logStateChange('scheduled_callback', null, { callbackId: cbRecord.id, scheduledDatetime, timezone });
       }
 
       // Also create matching scheduled_job if not already present
-      const existingJob = await db.query.scheduledJobs.findFirst({
+      const existingJob = await tx.query.scheduledJobs.findFirst({
         where: (sj, { eq }) => eq(sj.sourceCallAttemptId, callAttemptId)
       });
       if (!existingJob) {
-        await db.insert(scheduledJobs).values({
-          jobType: 'BORROWER_CALLBACK',
+        await tx.insert(scheduledJobs).values({
+          jobType: 'BORROWER_CALLBACK', callbackId,
           status: 'scheduled',
           campaignId: attempt.campaignId,
           loanId: loan.id,
@@ -173,11 +180,11 @@ export class PostCallProcessor {
 
     // 7. Handle Human Escalation (idempotent)
     if (outcome.humanRouteRequired) {
-      const existingEscalation = await db.query.humanEscalations.findFirst({
+      const existingEscalation = await tx.query.humanEscalations.findFirst({
         where: (he, { eq }) => eq(he.callAttemptId, callAttemptId)
       });
       if (!existingEscalation) {
-        await db.insert(humanEscalations).values({
+        await tx.insert(humanEscalations).values({
           loanId: loan.id,
           callAttemptId,
           reason: (outcome.escalationReason as any) || 'HUMAN_REQUESTED',
@@ -191,7 +198,7 @@ export class PostCallProcessor {
 
     // 8. Update loan contact metadata
     const nextAttemptCount = (loan.contactAttemptCount || 0) + 1;
-    await db.update(loans).set({
+    await tx.update(loans).set({
       contactAttemptCount: nextAttemptCount,
       lastContactDate: now,
       lastContactOutcome: outcome.disposition,
@@ -201,7 +208,7 @@ export class PostCallProcessor {
 
     // Also update phone number DNC flag if DNC was requested
     if (outcome.dnc && attempt.phoneNumberId) {
-      await db.update(phoneNumbers).set({
+      await tx.update(phoneNumbers).set({
         dnc: true,
         dncScope: outcome.dnc.scope,
         dncSource: 'post_call_processor',
@@ -238,11 +245,11 @@ export class PostCallProcessor {
       adapter: 'LOCAL_POC_ADAPTER'
     };
 
-    const existingOutbox = await db.query.servicingOutbox.findFirst({
+    const existingOutbox = await tx.query.servicingOutbox.findFirst({
       where: (so, { eq }) => eq(so.callAttemptId, callAttemptId)
     });
     if (!existingOutbox) {
-      await db.insert(servicingOutbox).values({
+      await tx.insert(servicingOutbox).values({
         callAttemptId,
         loanId: loan.id,
         referenceNumber: attempt.referenceNumber,
@@ -251,10 +258,11 @@ export class PostCallProcessor {
         payload: servicingPayload as any,
         validationStatus: 'valid',
         commitStatus: 'committed',
-        deliveryStatus: 'delivered_local'
+        deliveryStatus: 'saved_locally'
       });
     }
 
     return { success: true, servicingPayload };
+    });
   }
 }

@@ -13,3 +13,14 @@ bun.lockb
 *.key
 .neon
 coverage
+.cache/
+
+# Machine-specific environment files must never be committed.
+.env*
+!.env.example
+!.env.test.example
+.vercel/
+exports/
+backups/
+*.dump
+*.custom

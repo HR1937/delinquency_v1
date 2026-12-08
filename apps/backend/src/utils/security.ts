@@ -1,3 +1,4 @@
+import {remoteConsoleOrigins} from './remoteConsole';
 import crypto from 'crypto';
 import type { Context, Next } from 'hono';
 import { db } from '../db/client';
@@ -61,10 +62,12 @@ export function resetLoginAttempts(ipOrKey: string) {
 }
 
 const ALLOWED_ORIGINS = [
+  ...remoteConsoleOrigins(),
   'http://localhost:5173',
   'http://127.0.0.1:5173',
   'http://localhost:3000',
   'http://127.0.0.1:3000'
+  ,...(process.env.NODE_ENV === 'test' ? ['http://127.0.0.1:5174','http://localhost:5174'] : [])
 ];
 
 /**
@@ -96,6 +99,7 @@ export async function csrfAndOriginCheck(c: Context, next: Next) {
 }
 
 const ALLOWED_PUBLIC_PREFIXES = [
+  '/pay/',
   '/api/v1/webhooks/',
   '/api/v1/tools/',
   '/health'
@@ -145,37 +149,14 @@ export function isPublicTunnelRequest(c: Context): boolean {
   return false;
 }
 
-/**
- * Local Internal Console Boundary Middleware
- *
- * Enforces that internal operations console endpoints (campaign orchestration, accounts,
- * eligibility queue, schedules, outbox, etc.) can only be accessed from the local internal
- * network (direct loopback), completely eliminating the need for an operator login form
- * or human credentials while strictly prohibiting public tunnel / ngrok traffic from
- * reaching unauthenticated management routes.
- */
+/** Owner-requested public PoC console: no operator sign-in or tunnel restriction. */
 export async function enforceInternalConsoleBoundary(c: Context, next: Next) {
-  const url = new URL(c.req.url);
-  const pathname = url.pathname;
-
-  if (isPublicTunnelRequest(c)) {
-    if (!isAllowedPublicPath(pathname)) {
-      return c.json({
-        error: 'FORBIDDEN_PUBLIC_TUNNEL_ACCESS',
-        message: 'Operations console endpoints are restricted to local internal access only and are not accessible via public tunnels or external hosts.'
-      }, 403);
-    }
-  }
-
-  c.set('operatorUser', 'internal_console_user');
+  c.set('operatorUser', 'poc_console_user');
   c.set('operatorRole', 'console');
   return await next();
 }
 
-/**
- * Retain requireOperatorAuth alias pointing to internal console boundary
- * so existing console route definitions remain protected by network boundary without human login.
- */
+// Compatibility alias for existing console routes; provider authentication is separate.
 export const requireOperatorAuth = enforceInternalConsoleBoundary;
 
 /**

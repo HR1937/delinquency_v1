@@ -2,14 +2,16 @@ import { z } from 'zod';
 import * as dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'node:url';
 
 // Determine if running under test runner
 const isTestEnv = process.env.NODE_ENV === 'test' ||
   (typeof Bun !== 'undefined' && Bun.env.NODE_ENV === 'test') ||
   process.env.TEST_DISPOSABLE_DB_OPT_IN === 'true';
 
-const testEnvPath = path.resolve(process.cwd(), '.env.test');
-const defaultEnvPath = path.resolve(process.cwd(), '.env');
+const projectRoot = fileURLToPath(new URL('../../../', import.meta.url));
+const testEnvPath = path.join(projectRoot, '.env.test');
+const defaultEnvPath = path.join(projectRoot, '.env');
 
 if (isTestEnv && fs.existsSync(testEnvPath)) {
   dotenv.config({ path: testEnvPath, override: true });
@@ -26,7 +28,7 @@ const ConfigSchema = z.object({
   VAPI_ASSISTANT_ID: z.string().default(''),
   VAPI_PHONE_NUMBER_ID: z.string().default(''),
   VAPI_SIP_URI: z.string().default(''),
-  VAPI_WEBHOOK_SECRET: z.string().default('vapi_poc_webhook_secret_2026'),
+  VAPI_WEBHOOK_SECRET: z.string().default(''),
   TWILIO_ACCOUNT_SID: z.string().default(''),
   TWILIO_AUTH_TOKEN: z.string().default(''),
   TWILIO_VOICE_NUMBER: z.string().default(''),
@@ -35,8 +37,8 @@ const ConfigSchema = z.object({
     const clean = (v || '').trim().toLowerCase();
     return clean === 'enable' ? 'enable' : 'disable';
   }),
-  VERIFIED_PHONE_NUMBER: z.string().default('+919328234331'),
-  ALLOWED_TEST_DESTINATIONS: z.string().default('+919328234331,+916353191726'),
+  VERIFIED_PHONE_NUMBER: z.string().default(''),
+  ALLOWED_TEST_DESTINATIONS: z.string().default(''),
   VERIFIED_CALL_DESTINATIONS_E164: z.string().default('').transform(v => {
     return (v || '').split(',')
       .map(s => s.trim())
@@ -46,12 +48,16 @@ const ConfigSchema = z.object({
   }),
   PRODUCTION_CALLS_ENABLED: z.string().default('false').transform(v => v === 'true'),
   SUPERVISED_QA_VOICE_ENABLED: z.string().default('false').transform(v => v === 'true'),
+  AUTHORIZED_TELEPHONE_PARTICIPANT_IDS: z.string().default(''),
   CAMPAIGN_AUTODISPATCH_ENABLED: z.string().default('false').transform(v => v === 'true'),
   VAPI_WEB_QA_MODE: z.string().default('disable').transform(v => {
     const clean = (v || '').trim().toLowerCase();
     return clean === 'enable' ? 'enable' : 'disable';
   }),
   VAPI_QA_SERVER_URL: z.string().default(''),
+  BROWSER_TEST_PARTICIPANT_IDS: z.string().default(''),
+  BROWSER_TEST_PARTICIPATION_CONFIRMED_AT: z.string().default(''),
+  BROWSER_TEST_TIMEZONE: z.string().default('Asia/Kolkata'),
   PUBLIC_BASE_URL: z.string().default('http://localhost:3000'),
   PORT: z.string().default('3000').transform(Number),
   ADMIN_SECRET: z.string().default('c6b24505f9923e445339f4ad59e9a4f6be592db44ce8832a818314953bf6da4b'),

@@ -1,4 +1,34 @@
+import {remoteConsoleOrigins} from './utils/remoteConsole';
+import {deliverServicingFile,readServicingReceipt} from './domain/servicing/FileServicingAdapter';
+import twilio from 'twilio';
+import {reconcileSmsDelivery} from './domain/servicing/SmsDelivery';
+import {latestHandoff,escalationPriority,cancelPendingHandoff} from './domain/escalation/HumanHandoff';
+import {handoffRoutes,handoffWebhooks} from './routes/handoffs';
+import {telephoneRoutes} from './routes/telephone';
+import {closingProviderEvent} from './providers/vapi/ClosingControl';
+import {paymentInformationPage} from './domain/servicing/PaymentLinks';
+import {providerSentiment} from './domain/disposition/BrowserConversationReceipt';
+import {refreshServicingDates} from './domain/accounts/ServicingClockService';
+import {localDate,currentDpd,delinquencyBucket as dpdBucket} from './domain/accounts/ServicingClock';
+import {browserReceipt,providerSummary} from './domain/disposition/BrowserConversationReceipt';
+import { internalBrowserParticipants } from './domain/accounts/InternalBrowserParticipants';
+import { browserTestRoutes } from './routes/browserTests';
+import { saveBrowserOutcome } from './domain/disposition/BrowserOutcomeService';
+import { callbackInstant, callbackTimezone, CallbackInputError, updateCallback } from './domain/campaigns/CallbackLifecycle';
 import { Hono } from 'hono';
+import { MembershipValidationError, resolveMembershipContact } from './domain/campaigns/MembershipContact';
+import { isReferenceAccount, accountOrigin, matchesAccountScope, isBrowserTestAccount } from './domain/accounts/RecordProvenance';
+async function filterAccountScope<T extends {loanId?: string | null; sourceProvenance?: string}>(rows: T[], scope?: string): Promise<T[]> {
+  if(scope==='internal')return rows.filter(r=>r.sourceProvenance==='internal_team_test');
+  rows=rows.filter(r=>r.sourceProvenance!=='internal_team_test');
+  const accounts = await db.query.loans.findMany();
+  const ids = new Set(accounts.filter(l => matchesAccountScope(l,scope)).map(l => l.id));
+  return rows.filter(r => r.loanId ? ids.has(r.loanId) : scope !== 'reference');
+}
+
+import { browserRoutes, browserToolBoundary } from './routes/browser';
+import { operationsRoutes } from './routes/operations';
+import { browserToolNames, validBrowserSignature } from './providers/vapi/BrowserTools';
 import { cors } from 'hono/cors';
 import { config, isTwilioSmsEnabled, isWebQaEnabled, getVerifiedCallDestinations, isVerifiedCallDestination } from './config';
 import { db } from './db/client';
@@ -53,7 +83,8 @@ import {
   hashToken,
   checkLoginRateLimit,
   recordFailedLogin,
-  resetLoginAttempts
+  resetLoginAttempts,
+  isDisposableTestDatabaseTarget
 } from './utils/security';
 import { sanitizeText, sanitizePayload } from './utils/sanitizer';
 
@@ -63,7 +94,7 @@ export function maskPhoneE164(phone?: string | null): string {
   const match = trimmed.match(/^(\+\d{1,3})(\d+)(\d{4})$/);
   if (match) {
     const [, country, middle, last4] = match;
-    return `${country} ${'•'.repeat(Math.min(middle.length, 4))} ${last4}`;
+    return `${country} ${'â€¢'.repeat(Math.min(middle.length, 4))} ${last4}`;
   }
   if (trimmed.length > 4) {
     return `***${trimmed.slice(-4)}`;
@@ -93,6 +124,7 @@ const app = new Hono();
 
 // Local-only boundary: strictly restrict CORS to local development origins
 const ALLOWED_ORIGINS = [
+  ...remoteConsoleOrigins(),
   'http://localhost:5173',
   'http://127.0.0.1:5173',
   'http://localhost:3000',
@@ -106,7 +138,7 @@ app.use('*', cors({
     return null;
   },
   allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowHeaders: ['Content-Type', 'Authorization', 'x-vapi-secret', 'x-operator-token', 'x-admin-secret', 'x-enforce-auth', 'x-requested-with']
+  allowHeaders: ['Content-Type', 'Authorization', 'x-vapi-secret', 'x-operator-token', 'x-admin-secret', 'x-enforce-auth', 'x-requested-with', 'ngrok-skip-browser-warning']
 }));
 
 // Global error handler ensuring structured JSON and CORS headers on unexpected errors
@@ -123,11 +155,23 @@ app.onError((err, c) => {
 
 // Apply CSRF and Origin Protection to mutating requests
 app.use('*', csrfAndOriginCheck);
+app.get('/pay/:token',async c=>{c.header('Cache-Control','no-store');c.header('Referrer-Policy','no-referrer');c.header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");const page=await paymentInformationPage(c.req.param('token'));return page?c.html(page):c.text('Payment information link is invalid or expired.',404);});
+app.route('/api/v1/handoffs',handoffRoutes);
+app.route('/api/v1/webhooks/handoff',handoffWebhooks);
+app.route('/api/v1/telephone',telephoneRoutes);
+app.route('/api/v1/browser', browserRoutes);
+app.route('/api/v1/operations', operationsRoutes);
+app.route('/api/v1/browser-tests',browserTestRoutes);
+app.use('/api/v1/tools/*', browserToolBoundary);
+app.use('/api/v1/qa/*', async (c, next) => {
+  if (!isDisposableTestDatabaseTarget()) return c.json({ error: 'Engineering simulation endpoints are restricted to opted-in disposable databases.' }, 403);
+  return next();
+});
 
 // Health Check
 app.get('/health', (c) => c.json({ status: 'ok', timestamp: new Date().toISOString() }));
 
-// ─── OPERATOR AUTHENTICATION (RETIRED FOR STAKEHOLDER CONSOLE) ───────────
+// â”€â”€â”€ OPERATOR AUTHENTICATION (RETIRED FOR STAKEHOLDER CONSOLE) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.post('/api/v1/auth/login', async (c) => {
   return c.json({
     success: true,
@@ -150,7 +194,7 @@ app.post('/api/v1/auth/logout', async (c) => {
   return c.json({ success: true, message: 'Operator login retired.' });
 });
 
-// ─── DASHBOARD SUMMARY ──────────────────────────────────────────────────────
+// â”€â”€â”€ DASHBOARD SUMMARY â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/dashboard/summary', requireOperatorAuth, async (c) => {
   const campaignId = c.req.query('campaignId');
   if (campaignId && !isValidUuid(campaignId)) {
@@ -330,7 +374,7 @@ app.get('/api/v1/dashboard/summary', requireOperatorAuth, async (c) => {
   });
 });
 
-// ─── HELPER: MAP CONSENT STATE ─────────────────────────────────────────────
+// â”€â”€â”€ HELPER: MAP CONSENT STATE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function resolveConsentState(p: any): string {
   if (p.consentState && p.consentState !== 'UNKNOWN') {
     return p.consentState;
@@ -347,7 +391,7 @@ function resolveConsentState(p: any): string {
   return ConsentStateEnum.MISSING;
 }
 
-// ─── HELPER: MAP NEXT ACTION ───────────────────────────────────────────────
+// â”€â”€â”€ HELPER: MAP NEXT ACTION â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function resolveNextAction(evalResult: any): string {
   if (evalResult.eligible) {
     return NextActionEnum.DIAL;
@@ -389,12 +433,12 @@ function resolveNextAction(evalResult: any): string {
   return NextActionEnum.SUPPRESS;
 }
 
-// ─── CAMPAIGNS CRUD ─────────────────────────────────────────────────────────
+// â”€â”€â”€ CAMPAIGNS CRUD â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/campaigns', requireOperatorAuth, async (c) => {
   const requestedStatus = c.req.query('status');
 
   // Return operational campaigns (never exclude paused or completed unless filtered)
-  const campList = await db.query.campaigns.findMany({
+  const storedCampaigns = await db.query.campaigns.findMany({
     where: (cp, { eq, ne, or }) => {
       if (requestedStatus && requestedStatus !== 'all') {
         if (requestedStatus === 'running') {
@@ -407,27 +451,26 @@ app.get('/api/v1/campaigns', requireOperatorAuth, async (c) => {
     orderBy: (cp, { asc }) => [asc(cp.dpdMin), asc(cp.name)]
   });
 
+  const scope=c.req.query('scope');
+  const campList=storedCampaigns.filter(camp=>scope==='all'||(scope==='browser_test'?camp.recordPurpose==='browser_test':camp.recordPurpose!=='browser_test'));
+  const [accountRows,allSessions,campaignMemberRows,evalLogs] = await Promise.all([
+    db.query.loans.findMany(),db.query.conversationSessions.findMany(),db.query.campaignMembers.findMany(),
+    db.query.stateChangeLog.findMany({where:(s,{eq})=>eq(s.fieldName,'campaign_dispatch_run_evaluated'),orderBy:(s,{desc})=>[desc(s.changedAt)],limit:50}),
+  ]);
+  const accountIds = new Set(accountRows.filter(l => matchesAccountScope(l,scope)).map(l => l.id));
   const now = new Date();
-  const allSessions = await db.query.conversationSessions.findMany();
-
-  const evalLogs = await db.query.stateChangeLog.findMany({
-    where: (s, { eq }) => eq(s.fieldName, 'campaign_dispatch_run_evaluated'),
-    orderBy: (s, { desc }) => [desc(s.changedAt)],
-    limit: 50
-  });
 
   // Attach member counts, due count, latest evaluation, active calls, and operational eligibility to each campaign
   const results = await Promise.all(campList.map(async (camp) => {
-    const members = await db.query.campaignMembers.findMany({
-      where: (cm, { eq }) => eq(cm.campaignId, camp.id)
-    });
+    const storedMembers=campaignMemberRows.filter(m=>m.campaignId===camp.id);
 
+    const members = storedMembers.filter(m => accountIds.has(m.loanId));
     const activeMembers = members.filter(m => m.status === 'active');
     const dueForEvaluation = activeMembers.filter(m => !m.nextContactAt || new Date(m.nextContactAt) <= now).length;
 
     // Count real active and completed calls from conversationSessions
-    const activeCallsCount = allSessions.filter(s => s.campaignId === camp.id && (s.sessionStatus === 'connecting' || s.sessionStatus === 'in_progress')).length;
-    const completedCallsCount = allSessions.filter(s => s.campaignId === camp.id && s.sessionStatus === 'completed').length;
+    const activeCallsCount = allSessions.filter(s => accountIds.has(s.loanId) && s.campaignId === camp.id && (s.sessionStatus === 'connecting' || s.sessionStatus === 'in_progress')).length;
+    const completedCallsCount = allSessions.filter(s => accountIds.has(s.loanId) && s.campaignId === camp.id && s.sessionStatus === 'completed').length;
 
     // Retrieve latest eligibility evaluation from stateChangeLog if present
     const lastEvalLog = evalLogs.find(l => (l.newValue as any)?.campaignId === camp.id);
@@ -461,7 +504,7 @@ app.get('/api/v1/campaigns/due-contacts', requireOperatorAuth, async (c) => {
   return c.json(result);
 });
 
-// ─── HUMAN ESCALATION CONTACTS (AUTHORITATIVE REGISTRY) ─────────────────────
+// â”€â”€â”€ HUMAN ESCALATION CONTACTS (AUTHORITATIVE REGISTRY) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/escalation-contacts', requireOperatorAuth, async (c) => {
   const contacts = await EscalationContactService.listContacts(true);
   return c.json({ success: true, count: contacts.length, contacts });
@@ -545,9 +588,12 @@ app.post('/api/v1/campaigns', requireOperatorAuth, async (c) => {
   if (!name || typeof name !== 'string' || !name.trim()) {
     return c.json({ error: 'Campaign name is required' }, 400);
   }
+  if(body.recordPurpose && !['operational','browser_test'].includes(body.recordPurpose))return c.json({error:'Choose a valid campaign purpose.'},422);
 
   const [newCampaign] = await db.insert(campaigns).values({
     name: name.trim(),
+    recordPurpose:body.recordPurpose||'operational',
+    requireVerifiedContact:body.requireVerifiedContact===true,
     description: description ? description.trim() : null,
     cohortLabel: cohortLabel ? cohortLabel.trim() : null,
     campaignType,
@@ -563,6 +609,7 @@ app.post('/api/v1/campaigns', requireOperatorAuth, async (c) => {
     isSeeded: false
   }).returning();
 
+  await db.insert(stateChangeLog).values({ fieldName: 'campaign_created', newValue: { campaignId: newCampaign.id, name: newCampaign.name }, changedBy: c.get('operatorUser') || 'operator' });
   return c.json(newCampaign, 201);
 });
 
@@ -650,11 +697,14 @@ app.patch('/api/v1/campaigns/:id/status', requireOperatorAuth, async (c) => {
   if (!body.status || !validStatuses.includes(body.status)) {
     return c.json({ error: 'INVALID_STATUS', message: `Status must be one of: ${validStatuses.join(', ')}` }, 400);
   }
+  const previous = await db.query.campaigns.findFirst({ where: (p, { eq }) => eq(p.id, campaignId) });
+  const requestedStatus = body.status === 'running' ? 'ready' : body.status;
   const [updated] = await db.update(campaigns)
-    .set({ status: body.status, updatedAt: new Date() })
+    .set({ status: requestedStatus, updatedAt: new Date() })
     .where(eq(campaigns.id, campaignId))
     .returning();
   if (!updated) return c.json({ error: 'Campaign not found' }, 404);
+  await db.insert(stateChangeLog).values({ fieldName: 'campaign_status_changed', previousValue: previous?.status, newValue: { campaignId, status: requestedStatus }, changedBy: c.get('operatorUser') || 'operator' });
   return c.json({ success: true, campaign: updated });
 });
 
@@ -673,7 +723,7 @@ app.get('/api/v1/campaigns/:id/queue', requireOperatorAuth, async (c) => {
   const now = new Date();
   const queueItems = await Promise.all(members.map(async (m) => {
     const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, m.loanId) });
-    if (!loan) return null;
+    if (!loan || !matchesAccountScope(loan,c.req.query('scope'))) return null;
     const borrower = await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, loan.id) });
     const phones = await db.query.phoneNumbers.findMany({ where: (p, { eq }) => eq(p.loanId, loan.id) });
     const selectedPhone = phones.find(p => p.id === m.selectedPhoneNumberId) || phones.find(p => p.isPrimary) || phones[0] || null;
@@ -687,25 +737,10 @@ app.get('/api/v1/campaigns/:id/queue', requireOperatorAuth, async (c) => {
       return pDate.toISOString().slice(0, 10) === now.toISOString().slice(0, 10);
     });
 
-    // 1. Roll-rate risk: loans nearing 30 or 60 day boundary
-    let rollRateRisk = 0;
-    if ((loan.dpd >= 25 && loan.dpd <= 29) || (loan.dpd >= 50 && loan.dpd <= 59)) {
-      rollRateRisk = 30; // High urgency to prevent roll into next delinquency bucket
-    } else if (loan.dpd > 30) {
-      rollRateRisk = 20;
-    } else {
-      rollRateRisk = 10;
-    }
-
-    // 2. Days since last contact
-    const lastContact = m.lastContactAt ? new Date(m.lastContactAt).getTime() : new Date(m.addedAt).getTime();
-    const daysSinceLastContact = Math.max(0, Math.floor((now.getTime() - lastContact) / (1000 * 60 * 60 * 24)));
-    const elapsedScore = Math.min(daysSinceLastContact * 2, 30);
-
-    // 3. Promise-to-pay due today
-    const ptpScore = ptpDueToday ? 25 : 0;
-
-    const priorityScore = Math.min(100, Math.round(rollRateRisk + elapsedScore + ptpScore + ((loan.dpd / 60) * 15)));
+    const rollRateRisk = loan.priorityScore == null ? null : Number(loan.priorityScore);
+    const lastContact = m.lastContactAt || loan.lastContactDate;
+    const daysSinceLastContact = lastContact ? Math.max(0, Math.floor((now.getTime() - new Date(lastContact).getTime()) / 86400000)) : null;
+    const priorityScore = rollRateRisk;
 
     return {
       memberId: m.id,
@@ -727,7 +762,7 @@ app.get('/api/v1/campaigns/:id/queue', requireOperatorAuth, async (c) => {
     };
   }));
 
-  const validQueue = queueItems.filter(Boolean).sort((a: any, b: any) => b.priorityScore - a.priorityScore);
+  const validQueue = queueItems.filter(Boolean).sort((a: any, b: any) => (b.priorityScore ?? -1) - (a.priorityScore ?? -1) || (b.daysSinceLastContact ?? Number.MAX_SAFE_INTEGER) - (a.daysSinceLastContact ?? Number.MAX_SAFE_INTEGER) || Number(b.ptpDueToday) - Number(a.ptpDueToday));
   const rankedQueue = validQueue.map((item, index) => ({
     ...item,
     priorityRank: index + 1
@@ -743,7 +778,7 @@ app.get('/api/v1/campaigns/:id/queue', requireOperatorAuth, async (c) => {
   });
 });
 
-// ─── CAMPAIGN MEMBERS & AUDIT ───────────────────────────────────────────────
+// â”€â”€â”€ CAMPAIGN MEMBERS & AUDIT â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/campaigns/:id/members', requireOperatorAuth, async (c) => {
   const campaignId = c.req.param('id');
   if (!isValidUuid(campaignId)) {
@@ -778,7 +813,7 @@ app.get('/api/v1/campaigns/:id/members', requireOperatorAuth, async (c) => {
     };
   }));
 
-  return c.json(enriched);
+  return c.json(enriched.filter(m => m.loan && matchesAccountScope(m.loan,c.req.query('scope'))));
 });
 
 // Candidate borrowers available for campaign enrollment with search, filters, and preview
@@ -810,7 +845,7 @@ app.get('/api/v1/campaigns/:id/candidate-borrowers', requireOperatorAuth, async 
 
   const candidates = [];
   for (const l of allLoans) {
-    if (existingLoanIds.has(l.id)) continue;
+    if (!matchesAccountScope(l,c.req.query('scope')) || existingLoanIds.has(l.id)) continue;
 
     const b = await db.query.borrowers.findFirst({ where: (br, { eq }) => eq(br.loanId, l.id) });
     const phones = await db.query.phoneNumbers.findMany({ where: (p, { eq }) => eq(p.loanId, l.id) });
@@ -867,145 +902,89 @@ app.get('/api/v1/campaigns/:id/candidate-borrowers', requireOperatorAuth, async 
 
 app.post('/api/v1/campaigns/:id/members', requireOperatorAuth, async (c) => {
   const campaignId = c.req.param('id');
-  if (!isValidUuid(campaignId)) {
-    return c.json({ error: 'INVALID_CAMPAIGN_ID', message: 'Campaign ID must be a valid UUID' }, 400);
-  }
-
-  const camp = await db.query.campaigns.findFirst({ where: (cp, { eq }) => eq(cp.id, campaignId) });
-  if (!camp) return c.json({ error: 'Campaign not found' }, 404);
-
+  if (!isValidUuid(campaignId)) return c.json({ error: 'INVALID_CAMPAIGN_ID', message: 'Campaign ID must be a valid UUID' }, 400);
   const body = await c.req.json();
-  const loanIds: string[] = Array.isArray(body.loanIds) 
-    ? body.loanIds 
-    : body.loanId 
-    ? [body.loanId] 
-    : [];
-
-  if (loanIds.length === 0) {
-    return c.json({ error: 'INVALID_LOAN_ID', message: 'At least one valid loanId is required' }, 400);
+  const requestedIds = Array.isArray(body.loanIds) ? body.loanIds : body.loanId ? [body.loanId] : [];
+  if (!requestedIds.length || requestedIds.some((id: unknown) => typeof id !== 'string' || !isValidUuid(id))) {
+    return c.json({ error: 'INVALID_LOAN_ID', message: 'Every loanId must be a valid UUID' }, 400);
   }
-
+  const loanIds = [...new Set<string>(requestedIds)].sort();
   const { selectedPhoneNumberId, addedReason = 'operator_selection', performedBy = 'operator' } = body;
-  const addedMembers = [];
-
-  for (const loanId of loanIds) {
-    if (!isValidUuid(loanId)) continue;
-    const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
-    if (!loan) continue;
-
-    // Check if membership already exists
-    const existing = await db.query.campaignMembers.findFirst({
-      where: (cm, { eq, and }) => and(eq(cm.campaignId, campaignId), eq(cm.loanId, loanId))
-    });
-
-    if (existing) {
-      if (existing.status === 'removed' || existing.status === 'paused') {
-        const [reactivated] = await db.update(campaignMembers)
-          .set({
-            status: 'active',
-            selectedPhoneNumberId: selectedPhoneNumberId || existing.selectedPhoneNumberId,
-            updatedAt: new Date()
-          })
-          .where(eq(campaignMembers.id, existing.id))
-          .returning();
-
-        await db.insert(campaignMembershipAudit).values({
-          campaignId,
-          loanId,
-          action: 'reactivated',
-          previousStatus: existing.status,
-          newStatus: 'active',
-          reason: addedReason,
-          performedBy,
-          details: { selectedPhoneNumberId }
+  try {
+    const addedMembers = await db.transaction(async tx => {
+      const camp = await tx.query.campaigns.findFirst({ where: (cp, { eq }) => eq(cp.id, campaignId) });
+      if (!camp) throw new MembershipValidationError('Campaign not found', 404);
+      const added: (typeof campaignMembers.$inferSelect)[] = [];
+      for (const loanId of loanIds) {
+        // The account lock also serializes concurrent enrollment for the same account.
+        await tx.execute(sql`SELECT id FROM loans WHERE id = ${loanId} FOR UPDATE`);
+        const loan = await tx.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
+        if (!loan) throw new MembershipValidationError('Account not found', 404);
+        await tx.execute(sql`SELECT id FROM phone_numbers WHERE loan_id = ${loanId} ORDER BY id FOR UPDATE`);
+        const contacts = await tx.query.phoneNumbers.findMany({ where: (p, { eq }) => eq(p.loanId, loanId), orderBy: (p, { asc }) => [asc(p.id)] });
+        const existing = await tx.query.campaignMembers.findFirst({ where: (m, { and, eq }) => and(eq(m.campaignId, campaignId), eq(m.loanId, loanId)) });
+        const effectivePhoneId = resolveMembershipContact(loan, camp, contacts, selectedPhoneNumberId, existing?.selectedPhoneNumberId);
+        if (existing && !['removed', 'paused'].includes(existing.status)) continue;
+        const [member] = existing
+          ? await tx.update(campaignMembers).set({ status: 'active', selectedPhoneNumberId: effectivePhoneId, updatedAt: new Date() }).where(eq(campaignMembers.id, existing.id)).returning()
+          : await tx.insert(campaignMembers).values({ campaignId, loanId, selectedPhoneNumberId: effectivePhoneId, status: 'active', addedReason }).returning();
+        await tx.insert(campaignMembershipAudit).values({
+          campaignId, loanId, action: existing ? 'reactivated' : 'added', previousStatus: existing?.status || null,
+          newStatus: 'active', reason: addedReason, performedBy,
+          details: { previousPhoneNumberId: existing?.selectedPhoneNumberId || null, selectedPhoneNumberId: effectivePhoneId }
         });
-        addedMembers.push(reactivated);
+        added.push(member);
       }
-      continue;
-    }
-
-    let effectivePhoneId = selectedPhoneNumberId;
-    if (!effectivePhoneId) {
-      const primaryP = await db.query.phoneNumbers.findFirst({
-        where: (p, { eq, and }) => and(eq(p.loanId, loanId), eq(p.isPrimary, true))
-      });
-      effectivePhoneId = primaryP?.id || null;
-    }
-
-    const [member] = await db.insert(campaignMembers).values({
-      campaignId,
-      loanId,
-      selectedPhoneNumberId: effectivePhoneId,
-      status: 'active',
-      addedReason
-    }).returning();
-
-    await db.insert(campaignMembershipAudit).values({
-      campaignId,
-      loanId,
-      action: 'added',
-      previousStatus: null,
-      newStatus: 'active',
-      reason: addedReason,
-      performedBy,
-      details: { selectedPhoneNumberId: effectivePhoneId }
+      return added;
     });
-
-    addedMembers.push(member);
+    return c.json({ ...(addedMembers[0] || {}), success: true, count: addedMembers.length, members: addedMembers }, 201);
+  } catch (error) {
+    if (error instanceof MembershipValidationError) return c.json({ error: error.message }, error.status);
+    throw error;
   }
-
-  const primaryResponse = addedMembers[0] || {};
-  return c.json({
-    ...primaryResponse,
-    success: true,
-    count: addedMembers.length,
-    members: addedMembers
-  }, 201);
 });
 
 app.patch('/api/v1/campaigns/:id/members/:memberId', requireOperatorAuth, async (c) => {
   const { id: campaignId, memberId } = c.req.param();
-  if (!isValidUuid(campaignId) || !isValidUuid(memberId)) {
-    return c.json({ error: 'INVALID_ID', message: 'Campaign ID and Member ID must be valid UUIDs' }, 400);
-  }
-
+  if (!isValidUuid(campaignId) || !isValidUuid(memberId)) return c.json({ error: 'INVALID_ID', message: 'Campaign ID and Member ID must be valid UUIDs' }, 400);
   const body = await c.req.json();
   const { status, selectedPhoneNumberId, reason = 'operator_update', performedBy = 'operator' } = body;
-
-  const member = await db.query.campaignMembers.findFirst({
-    where: (cm, { eq, and }) => and(eq(cm.id, memberId), eq(cm.campaignId, campaignId))
-  });
-  if (!member) return c.json({ error: 'Campaign member not found' }, 404);
-
-  const updateData: Record<string, any> = { updatedAt: new Date() };
-  let action = 'updated';
-
-  if (status !== undefined && status !== member.status) {
-    updateData.status = status;
-    action = 'status_changed';
+  if (status !== undefined && !['active', 'paused', 'removed', 'completed'].includes(status)) return c.json({ error: 'Invalid membership status' }, 400);
+  try {
+    const updated = await db.transaction(async tx => {
+      const initial = await tx.query.campaignMembers.findFirst({ where: (m, { and, eq }) => and(eq(m.id, memberId), eq(m.campaignId, campaignId)) });
+      if (!initial) throw new MembershipValidationError('Campaign member not found', 404);
+      await tx.execute(sql`SELECT id FROM loans WHERE id = ${initial.loanId} FOR UPDATE`);
+      await tx.execute(sql`SELECT id FROM campaign_members WHERE id = ${memberId} FOR UPDATE`);
+      const member = await tx.query.campaignMembers.findFirst({ where: (m, { eq }) => eq(m.id, memberId) });
+      if (!member) throw new MembershipValidationError('Campaign member not found', 404);
+      const updateData: Partial<typeof campaignMembers.$inferInsert> = { updatedAt: new Date() };
+      const nextStatus = status ?? member.status;
+      if (nextStatus === 'active' || selectedPhoneNumberId !== undefined) {
+        const loan = await tx.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, member.loanId) });
+        const camp = await tx.query.campaigns.findFirst({ where: (cp, { eq }) => eq(cp.id, campaignId) });
+        if (!loan || !camp) throw new MembershipValidationError('Account or campaign not found', 404);
+        await tx.execute(sql`SELECT id FROM phone_numbers WHERE loan_id = ${member.loanId} ORDER BY id FOR UPDATE`);
+        const contacts = await tx.query.phoneNumbers.findMany({ where: (p, { eq }) => eq(p.loanId, member.loanId), orderBy: (p, { asc }) => [asc(p.id)] });
+        updateData.selectedPhoneNumberId = resolveMembershipContact(loan, camp, contacts, selectedPhoneNumberId, member.selectedPhoneNumberId);
+      }
+      if (status !== undefined) updateData.status = status;
+      const statusChanged = nextStatus !== member.status;
+      const effectivePhoneId = updateData.selectedPhoneNumberId ?? member.selectedPhoneNumberId;
+      const phoneChanged = effectivePhoneId !== member.selectedPhoneNumberId;
+      const action = statusChanged ? (phoneChanged ? 'status_and_phone_changed' : 'status_changed') : phoneChanged ? 'phone_selected' : 'updated';
+      const [saved] = await tx.update(campaignMembers).set(updateData).where(eq(campaignMembers.id, memberId)).returning();
+      await tx.insert(campaignMembershipAudit).values({
+        campaignId, loanId: member.loanId, action, previousStatus: member.status, newStatus: nextStatus, reason, performedBy,
+        details: { previousPhoneNumberId: member.selectedPhoneNumberId, selectedPhoneNumberId: effectivePhoneId }
+      });
+      return saved;
+    });
+    return c.json(updated);
+  } catch (error) {
+    if (error instanceof MembershipValidationError) return c.json({ error: error.message }, error.status);
+    throw error;
   }
-  if (selectedPhoneNumberId !== undefined && selectedPhoneNumberId !== member.selectedPhoneNumberId) {
-    updateData.selectedPhoneNumberId = selectedPhoneNumberId;
-    action = action === 'status_changed' ? 'status_and_phone_changed' : 'phone_selected';
-  }
-
-  const [updated] = await db.update(campaignMembers)
-    .set(updateData)
-    .where(eq(campaignMembers.id, memberId))
-    .returning();
-
-  await db.insert(campaignMembershipAudit).values({
-    campaignId,
-    loanId: member.loanId,
-    action,
-    previousStatus: member.status,
-    newStatus: updateData.status || member.status,
-    reason,
-    performedBy,
-    details: { selectedPhoneNumberId: updateData.selectedPhoneNumberId ?? member.selectedPhoneNumberId }
-  });
-
-  return c.json(updated);
 });
 
 app.delete('/api/v1/campaigns/:id/members/:memberId', requireOperatorAuth, async (c) => {
@@ -1056,7 +1035,7 @@ app.get('/api/v1/campaigns/:id/records', requireOperatorAuth, async (c) => {
   return c.json(loanList);
 });
 
-// ─── CAMPAIGN DISPATCH RUN: EVALUATE & PROCESS QUEUE (RUN ELIGIBLE BORROWERS NOW) ───
+// â”€â”€â”€ CAMPAIGN DISPATCH RUN: EVALUATE & PROCESS QUEUE (RUN ELIGIBLE BORROWERS NOW) â”€â”€â”€
 app.post('/api/v1/campaigns/:id/dispatch-run', requireOperatorAuth, async (c) => {
   const campaignId = c.req.param('id');
   if (!isValidUuid(campaignId)) {
@@ -1115,7 +1094,7 @@ app.post('/api/v1/campaigns/:id/dispatch-run', requireOperatorAuth, async (c) =>
 
     // Evaluate 12 Pre-Dial Gates
     const dncAcc = await db.query.dncRecords.findFirst({
-      where: (d, { eq, and }) => and(eq(d.loanId, loan.id), eq(d.isActive, true))
+      where: (d, { eq, and }) => and(eq(d.loanId, loan.id), eq(d.isActive, true), sql`${d.scope} IN ('account', 'both')`)
     });
     const v1 = await db.query.v1Restrictions.findMany({
       where: (v, { eq, and }) => and(eq(v.loanId, loan.id), eq(v.isActive, true))
@@ -1126,7 +1105,7 @@ app.post('/api/v1/campaigns/:id/dispatch-run', requireOperatorAuth, async (c) =>
     const recentAttempts = await db.query.callAttempts.findMany({
       where: (ca, { eq }) => eq(ca.loanId, loan.id),
       orderBy: [desc(callAttempts.initiatedAt)],
-      limit: 5
+      limit: 1000
     });
 
     const evalOutcome = PreDialGate.evaluate({
@@ -1135,7 +1114,7 @@ app.post('/api/v1/campaigns/:id/dispatch-run', requireOperatorAuth, async (c) =>
         dpd: loan.dpd,
         isBankrupt: loan.isBankrupt,
         isLitigation: loan.isLitigation,
-        isDeceased: loan.isDeceased,
+        isDeceased: loan.isDeceased, isScra: loan.isScra, hasLegalTrigger: loan.hasLegalTrigger,
         hasLossMitigation: loan.hasLossMitigation,
         hasActiveDispute: loan.hasActiveDispute,
         contactAttemptCount: loan.contactAttemptCount,
@@ -1149,7 +1128,7 @@ app.post('/api/v1/campaigns/:id/dispatch-run', requireOperatorAuth, async (c) =>
         dnc: phone.dnc,
         timezoneIana: phone.timezoneIana,
         isHygieneVerified: phone.isHygieneVerified,
-        isVerified: phone.isVerified,
+        isVerified: phone.isVerified, isActive: phone.isActive,
         preferredContactWindowStart: phone.preferredContactWindowStart,
         preferredContactWindowEnd: phone.preferredContactWindowEnd
       },
@@ -1274,7 +1253,7 @@ app.post('/api/v1/campaigns/:id/dispatch-run', requireOperatorAuth, async (c) =>
   });
 });
 
-// ─── HELPER: MAP DETAILED 12 GATES DIAGNOSTICS ──────────────────────────────
+// â”€â”€â”€ HELPER: MAP DETAILED 12 GATES DIAGNOSTICS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function formatDetailed12Gates(evalResult: any, loan: any, phone: any, campaign: any, dncAcc: boolean, restrictions: any[], cbs: any[]) {
   if (!evalResult || !phone) return [];
   const checkMap = new Map((evalResult.checkResults || []).map((cr: any) => [cr.check, cr]));
@@ -1401,15 +1380,15 @@ function formatDetailed12Gates(evalResult: any, loan: any, phone: any, campaign:
   ];
 }
 
-// ─── ACCOUNTS & PHONE NUMBERS CRUD ──────────────────────────────────────────
+// â”€â”€â”€ ACCOUNTS & PHONE NUMBERS CRUD â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Database-backed aggregate portfolio summary
 app.get('/api/v1/accounts/portfolio-summary', requireOperatorAuth, async (c) => {
   const allBorrowers = await db.query.borrowers.findMany({ columns: { id: true } });
   const allLoans = await db.query.loans.findMany({ columns: { id: true } });
   const allPhones = await db.query.phoneNumbers.findMany();
 
-  const verifiedPhones = allPhones.filter(p => p.isHygieneVerified === true).length;
-  const unverifiedPhones = allPhones.filter(p => p.isHygieneVerified !== true).length;
+  const verifiedPhones = allPhones.filter(p => p.isVerified === true && p.isActive).length;
+  const unverifiedPhones = allPhones.filter(p => p.isVerified !== true && p.isActive).length;
   const grantedConsentPhones = allPhones.filter(p => p.consentState === 'GRANTED' || p.tcpaConsent === true).length;
   const missingOrRevokedConsentPhones = allPhones.filter(p => p.consentState === 'MISSING' || p.consentState === 'REVOKED' || p.tcpaConsent === false).length;
 
@@ -1425,19 +1404,20 @@ app.get('/api/v1/accounts/portfolio-summary', requireOperatorAuth, async (c) => 
 });
 
 app.get('/api/v1/accounts', requireOperatorAuth, async (c) => {
+  await refreshServicingDates();
   const search = c.req.query('search') || '';
-  const loanList = await db.query.loans.findMany({
+  const storedLoans = await db.query.loans.findMany({
     orderBy: [desc(loans.createdAt)],
-    limit: 100
   });
 
-  const enriched = await Promise.all(loanList.map(async (l) => {
-    const borrower = await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, l.id) });
-    const phones = await db.query.phoneNumbers.findMany({ where: (p, { eq }) => eq(p.loanId, l.id) });
-    const dncAcc = await db.query.dncRecords.findFirst({
-      where: (d, { eq, and }) => and(eq(d.loanId, l.id), eq(d.isActive, true))
-    });
-
+  const scope = c.req.query('scope');
+  const loanList = storedLoans.filter(l => matchesAccountScope(l,scope));
+  const [people,phoneRows,dncRows,membershipRows]=await Promise.all([db.query.borrowers.findMany(),db.query.phoneNumbers.findMany(),db.query.dncRecords.findMany(),db.query.campaignMembers.findMany()]);
+  const enriched = loanList.map(l => {
+    l.dpd=currentDpd(l);l.delinquencyBucket=dpdBucket(l.dpd);
+    const borrower=people.find(b=>b.loanId===l.id&&b.isPrimary)||people.find(b=>b.loanId===l.id);
+    const phones=phoneRows.filter(p=>p.loanId===l.id);
+    const dncAcc=dncRows.find(d=>d.loanId===l.id&&d.isActive&&['account','both'].includes(d.scope));
     const phonesWithConsent = phones.map(p => ({
       ...p,
       consentState: resolveConsentState(p)
@@ -1445,11 +1425,13 @@ app.get('/api/v1/accounts', requireOperatorAuth, async (c) => {
 
     return {
       ...l,
+      recordOrigin: accountOrigin(l),
+      memberships:membershipRows.filter(m=>m.loanId===l.id&&m.status==='active').map(m=>({campaignId:m.campaignId,selectedPhoneNumberId:m.selectedPhoneNumberId})),
       borrower,
       phones: phonesWithConsent,
       accountDnc: !!dncAcc
     };
-  }));
+  });
 
   if (!search) return c.json(enriched);
 
@@ -1466,43 +1448,61 @@ app.get('/api/v1/accounts', requireOperatorAuth, async (c) => {
 
 app.post('/api/v1/accounts', requireOperatorAuth, async (c) => {
   const body = await c.req.json();
+  const recordPurpose=body.recordPurpose||'operational';
+  if(!['operational','browser_test'].includes(recordPurpose)||body.generatedTestTemplate&&recordPurpose!=='browser_test')return c.json({error:'Generated examples must remain browser-test accounts.'},422);
   const {
     loanNumber,
     dpd = 15,
     pastDueAmount = '250.00',
     totalToCure = '500.00',
     delinquencyBucket = '1-30',
-    firstName = 'Jane',
-    lastName = 'Doe',
+    firstName,
+    lastName,
     phoneE164,
     lineType = 'mobile',
-    tcpaConsent = true,
+    tcpaConsent = false,
     timezoneIana = 'America/New_York',
     isTestDestination = false,
     testRecipientAuthorized = false,
     campaignId
   } = body;
 
-  const finalLoanNumber = (loanNumber && loanNumber.trim()) 
-    ? loanNumber.trim() 
-    : `SYN-${Date.now().toString().slice(-6)}`;
+  if (!loanNumber?.trim() || !firstName?.trim() || !lastName?.trim() || !/^\+[1-9]\d{7,14}$/.test(phoneE164 || '')) {
+    return c.json({ error: 'ACCOUNT_DETAILS_REQUIRED', message: 'Enter the actual loan number, borrower first and last name, and a valid E.164 contact number.' }, 400);
+  }
+  if (!Number.isInteger(Number(dpd)) || Number(dpd) < 0 || !Number.isFinite(Number(pastDueAmount)) || Number(pastDueAmount) < 0 || !Number.isFinite(Number(totalToCure)) || Number(totalToCure) < 0) return c.json({ error: 'Invalid delinquency or servicing amounts' }, 400);
+  try { new Intl.DateTimeFormat('en', { timeZone: timezoneIana }).format(); } catch { return c.json({ error: 'Valid IANA timezone required' }, 400); }
+  const finalLoanNumber = loanNumber.trim();
+  const finalPhoneE164 = phoneE164.trim();
+  let ownerConfirmed=false;
+  if(body.participantId){
+    if(recordPurpose!=='browser_test'||!(await internalBrowserParticipants()).some(p=>p.id===body.participantId))return c.json({error:'Confirmed team contacts are available only for browser-test accounts.'},422);
+    const participant=await db.query.qaEscalationRecipients.findFirst({where:(r,{eq})=>eq(r.id,body.participantId)});
+    ownerConfirmed=participant?.phoneE164===finalPhoneE164&&participant.displayName.trim().toLowerCase()===`${firstName} ${lastName}`.trim().toLowerCase();
+    if(!ownerConfirmed)return c.json({error:'The selected team contact must match the supplied name and number.'},422);
+  }
 
-  const finalPhoneE164 = (phoneE164 && phoneE164.trim())
-    ? phoneE164.trim()
-    : `+1555010${Math.floor(100 + Math.random() * 900)}`;
+  if (campaignId) {
+    const camp = await db.query.campaigns.findFirst({ where: (cp, { eq }) => eq(cp.id, campaignId) });
+    if (!camp || (camp.recordPurpose==='browser_test')!==(recordPurpose==='browser_test') || camp.requireVerifiedContact || /verified contacts/i.test(camp.name) || Number(dpd) < camp.dpdMin || Number(dpd) > camp.dpdMax) return c.json({ error: 'Create the account first, then verify contact and enroll in a suitable campaign.' }, 400);
+  }
 
+  if (tcpaConsent && !body.consentEvidence?.trim()) return c.json({ error: 'Documented consent evidence is required to grant telephone consent.' }, 400);
+  return db.transaction(async tx => {
   // 1. Create loan
-  const [newLoan] = await db.insert(loans).values({
-    loanNumber: finalLoanNumber,
+  const [newLoan] = await tx.insert(loans).values({
+    loanNumber: finalLoanNumber, recordPurpose,
     dpd: Number(dpd),
+    dpdBaseline:Number(dpd),dpdAsOfDate:localDate(new Date(),timezoneIana),servicingTimezone:timezoneIana,
     pastDueAmount: String(pastDueAmount),
     totalToCure: String(totalToCure),
-    delinquencyBucket,
+    delinquencyBucket: dpdBucket(Number(dpd)),
+    upb: body.upb || null, interestRate: body.interestRate || null, piPayment: body.piPayment || null,
     isSeeded: false
   }).returning();
 
   // 2. Create borrower
-  const [newBorrower] = await db.insert(borrowers).values({
+  const [newBorrower] = await tx.insert(borrowers).values({
     loanId: newLoan.id,
     firstName,
     lastName,
@@ -1517,7 +1517,7 @@ app.post('/api/v1/accounts', requireOperatorAuth, async (c) => {
     ? ConsentStateEnum.GRANTED
     : ConsentStateEnum.MISSING;
 
-  const [newPhone] = await db.insert(phoneNumbers).values({
+  const [newPhone] = await tx.insert(phoneNumbers).values({
     loanId: newLoan.id,
     borrowerId: newBorrower.id,
     phoneE164: finalPhoneE164,
@@ -1526,8 +1526,11 @@ app.post('/api/v1/accounts', requireOperatorAuth, async (c) => {
     tcpaConsent: lineType === 'mobile' ? !!tcpaConsent : null,
     tcpaConsentDate: tcpaConsent ? new Date() : null,
     consentState,
+    consentEvidence: body.consentEvidence || null,
+    consentSource: tcpaConsent ? 'operator_documented' : null,
     timezoneIana,
-    isHygieneVerified: true,
+    isHygieneVerified: false,
+    isVerified: ownerConfirmed,verifiedBy:ownerConfirmed?'project_owner':null,verifiedAt:ownerConfirmed?new Date():null,verificationNotes:ownerConfirmed?'Owner-confirmed identity for browser testing only; no telephone consent or genuine mortgage data is implied.':null,
     isTestDestination: !!isTestDestination,
     testRecipientAuthorized: !!testRecipientAuthorized,
     testAttestationNotes: isTestDestination ? 'Operator synthetic contact' : null,
@@ -1537,7 +1540,7 @@ app.post('/api/v1/accounts', requireOperatorAuth, async (c) => {
   // 4. Optionally enroll in campaign
   let member = null;
   if (campaignId) {
-    [member] = await db.insert(campaignMembers).values({
+    [member] = await tx.insert(campaignMembers).values({
       campaignId,
       loanId: newLoan.id,
       selectedPhoneNumberId: newPhone.id,
@@ -1545,7 +1548,7 @@ app.post('/api/v1/accounts', requireOperatorAuth, async (c) => {
       addedReason: 'account_creation'
     }).returning();
 
-    await db.insert(campaignMembershipAudit).values({
+    await tx.insert(campaignMembershipAudit).values({
       campaignId,
       loanId: newLoan.id,
       action: 'added',
@@ -1564,6 +1567,7 @@ app.post('/api/v1/accounts', requireOperatorAuth, async (c) => {
     },
     member
   }, 201);
+  });
 });
 
 // Add phone number endpoint (supports both /phone-numbers and /phones)
@@ -1576,32 +1580,36 @@ const handleAddPhoneToAccount = async (c: any) => {
   const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
   if (!loan) return c.json({ error: 'Loan account not found' }, 404);
 
-  const borrower = await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, loan.id) });
+  let borrower = await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, loan.id) });
 
   const body = await c.req.json();
+  if (body.borrowerId) { borrower = await db.query.borrowers.findFirst({where:(b,{and,eq})=>and(eq(b.id,body.borrowerId),eq(b.loanId,loan.id))}); if (!borrower) return c.json({error:'Contact person must belong to this account.'},400); }
   const {
     phoneE164,
     lineType = 'mobile',
     isPrimary = true,
-    isHygieneVerified = true,
-    consentState = 'GRANTED',
-    tcpaConsent = true,
+    isHygieneVerified = false,
+    consentState = 'UNKNOWN',
+    tcpaConsent = false,
     consentSource = 'OPERATOR_DOCUMENTED',
-    consentEvidence = 'Express consent documented by servicing operator',
+    consentEvidence = '',
     dnc = false,
     timezoneIana = 'America/New_York',
     performedBy = 'operator'
   } = body;
 
-  if (!phoneE164 || typeof phoneE164 !== 'string' || !phoneE164.trim()) {
+  if (!phoneE164 || typeof phoneE164 !== 'string' || !/^\+[1-9]\d{7,14}$/.test(phoneE164.trim())) {
     return c.json({ error: 'INVALID_PHONE', message: 'Valid phone number is required' }, 400);
   }
 
   const cleanPhone = phoneE164.trim();
 
+  if (tcpaConsent && !consentEvidence?.trim()) return c.json({ error: 'Consent evidence is required when granting telephone consent.' }, 400);
+  return db.transaction(async tx => {
+  await tx.execute(sql`SELECT id FROM loans WHERE id=${loan.id} FOR UPDATE`);
   // If this phone is marked primary, demote existing primary phones on this loan
   if (isPrimary) {
-    await db.update(phoneNumbers)
+    await tx.update(phoneNumbers)
       .set({ isPrimary: false, updatedAt: new Date() })
       .where(eq(phoneNumbers.loanId, loan.id));
   }
@@ -1610,7 +1618,8 @@ const handleAddPhoneToAccount = async (c: any) => {
     ? ConsentStateEnum.NOT_APPLICABLE_TO_MOBILE_AUTODIAL_CONSENT 
     : consentState;
 
-  const [newPhone] = await db.insert(phoneNumbers).values({
+  const [newPhone] = await tx.insert(phoneNumbers).values({
+    label: body.label || null, relationship: body.relationship || 'primary_borrower',
     loanId: loan.id,
     borrowerId: borrower?.id || null,
     phoneE164: cleanPhone,
@@ -1625,15 +1634,15 @@ const handleAddPhoneToAccount = async (c: any) => {
     dncSetAt: dnc ? new Date() : null,
     timezoneIana,
     isHygieneVerified: !!isHygieneVerified,
-    isVerified: !!body.isVerified,
-    verifiedBy: body.isVerified ? (body.verifiedBy || operatorUser || 'internal_team') : null,
-    verifiedAt: body.isVerified ? new Date() : null,
+    isVerified: false,
+    verifiedBy: null,
+    verifiedAt: null,
     verificationNotes: body.verificationNotes || null,
     isSeeded: false
   }).returning();
 
   // Audit state change
-  await db.insert(stateChangeLog).values({
+  await tx.insert(stateChangeLog).values({
     loanId: loan.id,
     fieldName: 'phone_number_added',
     previousValue: null,
@@ -1663,6 +1672,7 @@ const handleAddPhoneToAccount = async (c: any) => {
     success: true,
     phone: resolvedPhone
   }, 201);
+  });
 };
 
 app.post('/api/v1/accounts/:id/phone-numbers', requireOperatorAuth, handleAddPhoneToAccount);
@@ -1674,9 +1684,10 @@ app.get('/api/v1/accounts/:id', requireOperatorAuth, async (c) => {
   if (!loan) return c.json({ error: 'Loan account not found' }, 404);
 
   const borrower = await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, loan.id) });
+  const accountBorrowers = await db.query.borrowers.findMany({where:(b,{eq})=>eq(b.loanId,loan.id)});
   const phones = await db.query.phoneNumbers.findMany({ where: (p, { eq }) => eq(p.loanId, loan.id) });
   const dncAcc = await db.query.dncRecords.findFirst({
-    where: (d, { eq, and }) => and(eq(d.loanId, loan.id), eq(d.isActive, true))
+    where: (d, { eq, and }) => and(eq(d.loanId, loan.id), eq(d.isActive, true), sql`${d.scope} IN ('account', 'both')`)
   });
   const restrictions = await db.query.v1Restrictions.findMany({
     where: (v, { eq, and }) => and(eq(v.loanId, loan.id), eq(v.isActive, true))
@@ -1697,7 +1708,7 @@ app.get('/api/v1/accounts/:id', requireOperatorAuth, async (c) => {
       dpd: loan.dpd,
       isBankrupt: loan.isBankrupt,
       isLitigation: loan.isLitigation,
-      isDeceased: loan.isDeceased,
+      isDeceased: loan.isDeceased, isScra: loan.isScra, hasLegalTrigger: loan.hasLegalTrigger,
       hasLossMitigation: loan.hasLossMitigation,
       hasActiveDispute: loan.hasActiveDispute,
       contactAttemptCount: loan.contactAttemptCount,
@@ -1746,6 +1757,7 @@ app.get('/api/v1/accounts/:id', requireOperatorAuth, async (c) => {
   return c.json({
     loan,
     borrower,
+    borrowers: accountBorrowers,
     phones: phones.map(p => ({
       ...p,
       consentState: resolveConsentState(p)
@@ -1765,7 +1777,7 @@ async function updateAccountAndEvaluate(loanId: string, body: any, operatorUser:
   if (!loan) throw new Error('Loan account not found');
 
   const existingDnc = await db.query.dncRecords.findFirst({
-    where: (d, { eq, and }) => and(eq(d.loanId, loanId), eq(d.isActive, true))
+    where: (d, { eq, and }) => and(eq(d.loanId, loanId), eq(d.isActive, true), sql`${d.scope} IN ('account', 'both')`)
   });
   const existingPhones = await db.query.phoneNumbers.findMany({
     where: (p, { eq }) => eq(p.loanId, loanId)
@@ -1784,10 +1796,9 @@ async function updateAccountAndEvaluate(loanId: string, body: any, operatorUser:
       totalToCure: loan.totalToCure,
       isBankrupt: loan.isBankrupt,
       isLitigation: loan.isLitigation,
-      isDeceased: loan.isDeceased,
+      isDeceased: loan.isDeceased, isScra: loan.isScra, hasLegalTrigger: loan.hasLegalTrigger,
       hasLossMitigation: loan.hasLossMitigation,
       hasActiveDispute: loan.hasActiveDispute,
-      isScra: loan.isScra,
       hardshipEligible: loan.hardshipEligible,
       recentNsf: loan.recentNsf,
       contactAttemptCount: loan.contactAttemptCount
@@ -1798,11 +1809,22 @@ async function updateAccountAndEvaluate(loanId: string, body: any, operatorUser:
   };
 
   const loanUpdates: Record<string, any> = { updatedAt: new Date() };
+  const accountZone=body.servicingTimezone??loan.servicingTimezone;
+  if(body.servicingTimezone!==undefined){
+    try{localDate(new Date(),body.servicingTimezone);}catch{return c.json({error:'A valid account servicing IANA timezone is required.'},400);}
+    if(!body.reason?.trim())return c.json({error:'Document why the account calendar timezone is being set or corrected.'},400);
+    loanUpdates.servicingTimezone=body.servicingTimezone;
+    loanUpdates.dpdBaseline=currentDpd(loan);
+    loanUpdates.dpdAsOfDate=localDate(new Date(),body.servicingTimezone);
+  }
 
   // Group A & D Loan Flags
   if (body.dpd !== undefined) {
     loanUpdates.dpd = Number(body.dpd);
-    loanUpdates.delinquencyBucket = body.dpd <= 30 ? '1-30' : (body.dpd <= 59 ? '31-59' : '60+');
+    loanUpdates.dpdBaseline=Number(body.dpd);
+    if(!accountZone)return c.json({error:'Set the account servicing timezone before updating DPD.'},422);
+    loanUpdates.dpdAsOfDate=localDate(new Date(),accountZone);
+    loanUpdates.delinquencyBucket = dpdBucket(Number(body.dpd));
   }
   if (body.pastDueAmount !== undefined) loanUpdates.pastDueAmount = String(body.pastDueAmount);
   if (body.totalToCure !== undefined) loanUpdates.totalToCure = String(body.totalToCure);
@@ -1816,6 +1838,12 @@ async function updateAccountAndEvaluate(loanId: string, body: any, operatorUser:
   if (body.recentNsf !== undefined) loanUpdates.recentNsf = !!body.recentNsf;
   if (body.contactAttemptCount !== undefined) loanUpdates.contactAttemptCount = Number(body.contactAttemptCount);
   if (body.productType !== undefined) loanUpdates.productType = body.productType;
+  if (body.hasLegalTrigger !== undefined) loanUpdates.hasLegalTrigger = !!body.hasLegalTrigger;
+  if (body.autopayEnrolled !== undefined) loanUpdates.autopayEnrolled = !!body.autopayEnrolled;
+  for (const key of ['upb','piPayment','interestRate']) if (body[key] !== undefined) {
+    if (body[key] !== null && body[key] !== '' && (!Number.isFinite(Number(body[key])) || Number(body[key]) < 0)) throw new Error(`Invalid ${key}`);
+    loanUpdates[key] = body[key] === '' || body[key] === null ? null : String(body[key]);
+  }
 
   const [updatedLoan] = await db.update(loans)
     .set(loanUpdates)
@@ -1978,7 +2006,7 @@ async function updateAccountAndEvaluate(loanId: string, body: any, operatorUser:
   const refreshedBorrower = await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, loanId) });
   const refreshedPhones = await db.query.phoneNumbers.findMany({ where: (p, { eq }) => eq(p.loanId, loanId) });
   const refreshedDnc = await db.query.dncRecords.findFirst({
-    where: (d, { eq, and }) => and(eq(d.loanId, loanId), eq(d.isActive, true))
+    where: (d, { eq, and }) => and(eq(d.loanId, loanId), eq(d.isActive, true), sql`${d.scope} IN ('account', 'both')`)
   });
   const refreshedV1 = await db.query.v1Restrictions.findMany({
     where: (v, { eq, and }) => and(eq(v.loanId, loanId), eq(v.isActive, true))
@@ -1989,7 +2017,7 @@ async function updateAccountAndEvaluate(loanId: string, body: any, operatorUser:
   const recentAttempts = await db.query.callAttempts.findMany({
     where: (ca, { eq }) => eq(ca.loanId, loanId),
     orderBy: [desc(callAttempts.initiatedAt)],
-    limit: 5
+    limit: 1000
   });
 
   const primaryPhone = refreshedPhones.find(p => p.isPrimary) || refreshedPhones[0] || null;
@@ -2114,7 +2142,7 @@ app.get('/api/v1/accounts/:id/pre-dial-evaluation', requireOperatorAuth, async (
   const phones = await db.query.phoneNumbers.findMany({ where: (p, { eq }) => eq(p.loanId, loanId) });
   const primaryPhone = phones.find(p => p.isPrimary) || phones[0] || null;
   const dncAcc = await db.query.dncRecords.findFirst({
-    where: (d, { eq, and }) => and(eq(d.loanId, loanId), eq(d.isActive, true))
+    where: (d, { eq, and }) => and(eq(d.loanId, loanId), eq(d.isActive, true), sql`${d.scope} IN ('account', 'both')`)
   });
   const v1 = await db.query.v1Restrictions.findMany({
     where: (v, { eq, and }) => and(eq(v.loanId, loanId), eq(v.isActive, true))
@@ -2125,7 +2153,7 @@ app.get('/api/v1/accounts/:id/pre-dial-evaluation', requireOperatorAuth, async (
   const recentAttempts = await db.query.callAttempts.findMany({
     where: (ca, { eq }) => eq(ca.loanId, loanId),
     orderBy: [desc(callAttempts.initiatedAt)],
-    limit: 5
+    limit: 1000
   });
 
   const now = new Date();
@@ -2135,7 +2163,7 @@ app.get('/api/v1/accounts/:id/pre-dial-evaluation', requireOperatorAuth, async (
       dpd: loan.dpd,
       isBankrupt: loan.isBankrupt,
       isLitigation: loan.isLitigation,
-      isDeceased: loan.isDeceased,
+      isDeceased: loan.isDeceased, isScra: loan.isScra, hasLegalTrigger: loan.hasLegalTrigger,
       hasLossMitigation: loan.hasLossMitigation,
       hasActiveDispute: loan.hasActiveDispute,
       contactAttemptCount: loan.contactAttemptCount,
@@ -2203,7 +2231,8 @@ app.get('/api/v1/accounts/:id/pre-dial-evaluation', requireOperatorAuth, async (
 app.post('/api/v1/accounts/:id/borrowers', requireOperatorAuth, async (c) => {
   const loanId = c.req.param('id');
   const body = await c.req.json();
-  const { firstName = 'CoBorrower', lastName = 'Doe', preferredLanguage = 'en' } = body;
+  const { firstName, lastName, preferredLanguage = 'en' } = body;
+  if (!firstName?.trim() || !lastName?.trim()) return c.json({error:'Enter the actual borrower name.'},400);
 
   const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
   if (!loan) return c.json({ error: 'Loan not found' }, 404);
@@ -2217,6 +2246,7 @@ app.post('/api/v1/accounts/:id/borrowers', requireOperatorAuth, async (c) => {
     isSeeded: false
   }).returning();
 
+  await db.insert(stateChangeLog).values({loanId,borrowerId:newBorrower.id,fieldName:'borrower_added',newValue:{borrowerId:newBorrower.id},changedBy:c.get('operatorUser') || 'operator'});
   return c.json(newBorrower, 201);
 });
 
@@ -2226,7 +2256,15 @@ app.patch('/api/v1/phones/:id', requireOperatorAuth, async (c) => {
   const phone = await db.query.phoneNumbers.findFirst({ where: (p, { eq }) => eq(p.id, phoneId) });
   if (!phone) return c.json({ error: 'Phone number not found' }, 404);
 
+  if (body.isVerified === true && (!body.verificationNotes?.trim() || !body.verifiedBy?.trim())) return c.json({ error: 'Verification requires the confirming team member and evidence notes.' }, 400);
+  if (body.timezoneIana !== undefined) { try { new Intl.DateTimeFormat('en', { timeZone: body.timezoneIana }).format(); } catch { return c.json({ error: 'Invalid IANA timezone' }, 400); } }
+  return db.transaction(async tx => {
+  await tx.execute(sql`SELECT id FROM loans WHERE id=${phone.loanId} FOR UPDATE`);
   const updateData: Record<string, any> = { updatedAt: new Date() };
+  if (body.isPrimary !== undefined) {
+    updateData.isPrimary = !!body.isPrimary;
+    if (body.isPrimary) await tx.update(phoneNumbers).set({ isPrimary: false }).where(eq(phoneNumbers.loanId, phone.loanId));
+  }
   if (body.label !== undefined) updateData.label = body.label;
   if (body.relationship !== undefined) updateData.relationship = body.relationship;
   if (body.lineType !== undefined) {
@@ -2235,6 +2273,7 @@ app.patch('/api/v1/phones/:id', requireOperatorAuth, async (c) => {
       updateData.consentState = ConsentStateEnum.NOT_APPLICABLE_TO_MOBILE_AUTODIAL_CONSENT;
     }
   }
+  if (body.tcpaConsent === true && !body.consentEvidence?.trim() && !phone.consentEvidence?.trim()) return c.json({ error: 'Consent evidence is required when granting telephone consent.' }, 400);
   if (body.tcpaConsent !== undefined) {
     updateData.tcpaConsent = !!body.tcpaConsent;
     updateData.tcpaConsentDate = body.tcpaConsent ? new Date() : null;
@@ -2273,14 +2312,23 @@ app.patch('/api/v1/phones/:id', requireOperatorAuth, async (c) => {
   if (body.testAttestationNotes !== undefined) updateData.testAttestationNotes = body.testAttestationNotes;
   if (body.isActive !== undefined) updateData.isActive = !!body.isActive;
 
-  const [updated] = await db.update(phoneNumbers)
+  const [updated] = await tx.update(phoneNumbers)
     .set(updateData)
     .where(eq(phoneNumbers.id, phoneId))
     .returning();
 
+  await tx.insert(stateChangeLog).values({ loanId: phone.loanId, phoneNumberId: phone.id, borrowerId: phone.borrowerId,
+    fieldName: body.isVerified !== undefined ? (body.isVerified ? 'contact_verified' : 'contact_verification_revoked') : 'contact_updated',
+    previousValue: phone, newValue: updated, reason: body.verificationNotes || 'Operator contact update', changedBy: body.verifiedBy || c.get('operatorUser') || 'operator' });
+  if (body.dnc !== undefined) {
+    const restriction = await tx.query.dncRecords.findFirst({where:(d,{and,eq})=>and(eq(d.loanId,phone.loanId),eq(d.phoneNumberId,phone.id),eq(d.scope,'number'),eq(d.isActive,true))});
+    if (body.dnc && !restriction) await tx.insert(dncRecords).values({loanId:phone.loanId,phoneNumberId:phone.id,scope:'number',source:'operator_action'});
+    if (!body.dnc && restriction) await tx.update(dncRecords).set({isActive:false}).where(eq(dncRecords.id,restriction.id));
+  }
   return c.json({
     ...updated,
     consentState: resolveConsentState(updated)
+  });
   });
 });
 
@@ -2298,7 +2346,7 @@ app.delete('/api/v1/phones/:id', requireOperatorAuth, async (c) => {
   return c.json({ success: true, phone: updated });
 });
 
-// ─── ELIGIBILITY QUEUE & ON-DEMAND EVALUATION ──────────────────────────────
+// â”€â”€â”€ ELIGIBILITY QUEUE & ON-DEMAND EVALUATION â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/eligibility/queue', requireOperatorAuth, async (c) => {
   const campaignIdParam = c.req.query('campaignId');
   if (campaignIdParam && !isValidUuid(campaignIdParam)) {
@@ -2382,7 +2430,7 @@ app.get('/api/v1/eligibility/queue', requireOperatorAuth, async (c) => {
     const recentAttempts = await db.query.callAttempts.findMany({
       where: (ca, { eq }) => eq(ca.loanId, l.id),
       orderBy: [desc(callAttempts.initiatedAt)],
-      limit: 5
+      limit: 1000
     });
 
     const evalResult = PreDialGate.evaluate({
@@ -2480,7 +2528,7 @@ app.get('/api/v1/eligibility/queue', requireOperatorAuth, async (c) => {
   return c.json(results);
 });
 
-// ─── CALL DISPATCH: NORMAL CALL NOW (SERVER RE-EVALUATES GATES) ─────────────
+// â”€â”€â”€ CALL DISPATCH: NORMAL CALL NOW (SERVER RE-EVALUATES GATES) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.post('/api/v1/campaigns/:id/launch-call', requireOperatorAuth, async (c) => {
   const campaignId = c.req.param('id');
   if (!isValidUuid(campaignId)) {
@@ -2532,7 +2580,7 @@ app.post('/api/v1/campaigns/:id/launch-call', requireOperatorAuth, async (c) => 
 
   // Fresh gate evaluation immediately prior to dispatch
   const dncAcc = await db.query.dncRecords.findFirst({
-    where: (d, { eq, and }) => and(eq(d.loanId, loan.id), eq(d.isActive, true))
+    where: (d, { eq, and }) => and(eq(d.loanId, loan.id), eq(d.isActive, true), sql`${d.scope} IN ('account', 'both')`)
   });
   const v1 = await db.query.v1Restrictions.findMany({
     where: (v, { eq, and }) => and(eq(v.loanId, loan.id), eq(v.isActive, true))
@@ -2543,7 +2591,7 @@ app.post('/api/v1/campaigns/:id/launch-call', requireOperatorAuth, async (c) => 
   const recentAttempts = await db.query.callAttempts.findMany({
     where: (ca, { eq }) => eq(ca.loanId, loan.id),
     orderBy: [desc(callAttempts.initiatedAt)],
-    limit: 5
+    limit: 1000
   });
 
   const evalOutcome = PreDialGate.evaluate({
@@ -2552,7 +2600,7 @@ app.post('/api/v1/campaigns/:id/launch-call', requireOperatorAuth, async (c) => 
       dpd: loan.dpd,
       isBankrupt: loan.isBankrupt,
       isLitigation: loan.isLitigation,
-      isDeceased: loan.isDeceased,
+      isDeceased: loan.isDeceased, isScra: loan.isScra, hasLegalTrigger: loan.hasLegalTrigger,
       hasLossMitigation: loan.hasLossMitigation,
       hasActiveDispute: loan.hasActiveDispute,
       contactAttemptCount: loan.contactAttemptCount,
@@ -2566,7 +2614,7 @@ app.post('/api/v1/campaigns/:id/launch-call', requireOperatorAuth, async (c) => 
       dnc: phone.dnc,
       timezoneIana: phone.timezoneIana,
       isHygieneVerified: phone.isHygieneVerified,
-      isVerified: phone.isVerified,
+      isVerified: phone.isVerified, isActive: phone.isActive,
       preferredContactWindowStart: phone.preferredContactWindowStart,
       preferredContactWindowEnd: phone.preferredContactWindowEnd
     },
@@ -2713,7 +2761,7 @@ app.post('/api/v1/campaigns/:id/launch-call', requireOperatorAuth, async (c) => 
   }
 });
 
-// ─── CALL DISPATCH: SUPERVISED DIRECT TEST OVERRIDE ─────────────────────────
+// â”€â”€â”€ CALL DISPATCH: SUPERVISED DIRECT TEST OVERRIDE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.post('/api/v1/campaigns/:id/override-call', requireOperatorAuth, async (c) => {
   const body = await c.req.json();
   const {
@@ -2765,7 +2813,7 @@ app.post('/api/v1/campaigns/:id/override-call', requireOperatorAuth, async (c) =
 
   // Fresh gate evaluation to capture all violated gates
   const dncAcc = await db.query.dncRecords.findFirst({
-    where: (d, { eq, and }) => and(eq(d.loanId, loan.id), eq(d.isActive, true))
+    where: (d, { eq, and }) => and(eq(d.loanId, loan.id), eq(d.isActive, true), sql`${d.scope} IN ('account', 'both')`)
   });
   const v1 = await db.query.v1Restrictions.findMany({
     where: (v, { eq, and }) => and(eq(v.loanId, loan.id), eq(v.isActive, true))
@@ -2776,7 +2824,7 @@ app.post('/api/v1/campaigns/:id/override-call', requireOperatorAuth, async (c) =
   const recentAttempts = await db.query.callAttempts.findMany({
     where: (ca, { eq }) => eq(ca.loanId, loan.id),
     orderBy: [desc(callAttempts.initiatedAt)],
-    limit: 5
+    limit: 1000
   });
 
   const evalOutcome = PreDialGate.evaluate({
@@ -2785,7 +2833,7 @@ app.post('/api/v1/campaigns/:id/override-call', requireOperatorAuth, async (c) =
       dpd: loan.dpd,
       isBankrupt: loan.isBankrupt,
       isLitigation: loan.isLitigation,
-      isDeceased: loan.isDeceased,
+      isDeceased: loan.isDeceased, isScra: loan.isScra, hasLegalTrigger: loan.hasLegalTrigger,
       hasLossMitigation: loan.hasLossMitigation,
       hasActiveDispute: loan.hasActiveDispute,
       contactAttemptCount: loan.contactAttemptCount,
@@ -2799,7 +2847,7 @@ app.post('/api/v1/campaigns/:id/override-call', requireOperatorAuth, async (c) =
       dnc: phone.dnc,
       timezoneIana: phone.timezoneIana,
       isHygieneVerified: phone.isHygieneVerified,
-      isVerified: phone.isVerified,
+      isVerified: phone.isVerified, isActive: phone.isActive,
       preferredContactWindowStart: phone.preferredContactWindowStart,
       preferredContactWindowEnd: phone.preferredContactWindowEnd
     },
@@ -2928,7 +2976,7 @@ app.post('/api/v1/campaigns/:id/override-call', requireOperatorAuth, async (c) =
   });
 });
 
-// ─── SCHEDULED JOBS CRUD & OPERATOR SCHEDULING ──────────────────────────────
+// â”€â”€â”€ SCHEDULED JOBS CRUD & OPERATOR SCHEDULING â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/schedules', requireOperatorAuth, async (c) => {
   const list = await db.query.scheduledJobs.findMany({
     orderBy: [desc(scheduledJobs.dueAtUtc)],
@@ -2948,7 +2996,7 @@ app.get('/api/v1/schedules', requireOperatorAuth, async (c) => {
     };
   }));
 
-  return c.json(enriched);
+  return c.json(await filterAccountScope(enriched, c.req.query('scope')));
 });
 
 app.post('/api/v1/schedules', requireOperatorAuth, async (c) => {
@@ -2971,7 +3019,11 @@ app.post('/api/v1/schedules', requireOperatorAuth, async (c) => {
 
   const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
   if (!loan) return c.json({ error: 'Loan not found' }, 404);
+  if (isReferenceAccount(loan)&&!isBrowserTestAccount(loan)) return c.json({error:'REFERENCE_ACCOUNT: Reference records cannot be scheduled for operational contact.'},422);
 
+  if (!/([zZ]|[+-]\d{2}:\d{2})$/.test(dueAtUtc) || !Number.isFinite(new Date(dueAtUtc).getTime())) return c.json({ error: 'Use an ISO timestamp with an explicit UTC offset.' }, 400);
+  try { new Intl.DateTimeFormat('en', { timeZone: originalTimezoneIana }).format(); } catch { return c.json({ error: 'Valid IANA timezone required' }, 400); }
+  if (!['OPERATOR_SCHEDULED','BORROWER_CALLBACK','AUTO_RETRY','CAMPAIGN_RUN'].includes(jobType)) return c.json({ error: 'Invalid follow-up type' }, 400);
   const [job] = await db.insert(scheduledJobs).values({
     jobType,
     status: 'scheduled',
@@ -2985,6 +3037,7 @@ app.post('/api/v1/schedules', requireOperatorAuth, async (c) => {
     notes: notes || null
   }).returning();
 
+  await db.insert(stateChangeLog).values({ loanId, fieldName: 'followup_created', newValue: { jobId: job.id, dueAtUtc: job.dueAtUtc, timezone: originalTimezoneIana, source: jobType }, reason: notes || null, changedBy: c.get('operatorUser') || 'operator' });
   return c.json(job, 201);
 });
 
@@ -2995,31 +3048,48 @@ app.patch('/api/v1/schedules/:id', requireOperatorAuth, async (c) => {
 
   const job = await db.query.scheduledJobs.findFirst({ where: (sj, { eq }) => eq(sj.id, jobId) });
   if (!job) return c.json({ error: 'Scheduled job not found' }, 404);
+  if(job.callbackId){
+    try{await updateCallback(job.callbackId,{...(status!==undefined?{status}:{}),...(notes!==undefined?{humanReadableNote:notes}:{}),...(dueAtUtc!==undefined?{callbackScheduledDatetime:dueAtUtc}:{}),...(body.originalTimezoneIana!==undefined?{callbackTimezoneIana:body.originalTimezoneIana}:{})},c.get('operatorUser')||'operator');
+      return c.json(await db.query.scheduledJobs.findFirst({where:(j,{eq})=>eq(j.id,jobId)}));
+    }catch(error){if(error instanceof CallbackInputError)return c.json({error:error.message},error.status);throw error;}
+  }
+
 
   const updateData: Record<string, any> = { updatedAt: new Date() };
-  if (status !== undefined) updateData.status = status;
+  if (status !== undefined && !['scheduled','completed','cancelled'].includes(status)) return c.json({ error: 'Invalid follow-up status' }, 400);
+  if (status !== undefined) { updateData.status = status; if (status === 'completed') updateData.completedAt = new Date(); }
   if (notes !== undefined) updateData.notes = notes;
-  if (dueAtUtc !== undefined) updateData.dueAtUtc = new Date(dueAtUtc);
+  if (dueAtUtc !== undefined) { if (!/([zZ]|[+-]\d{2}:\d{2})$/.test(dueAtUtc) || !Number.isFinite(new Date(dueAtUtc).getTime())) return c.json({error:'Use a valid ISO datetime with UTC offset.'},400); updateData.dueAtUtc = new Date(dueAtUtc); }
 
   const [updated] = await db.update(scheduledJobs)
     .set(updateData)
     .where(eq(scheduledJobs.id, jobId))
     .returning();
-
+  if (job.callbackId) { const cbChanges:any={}; if(status) {cbChanges.status=status;cbChanges.completedAt=status==='completed'?new Date():null;} if(dueAtUtc)cbChanges.callbackScheduledDatetime=new Date(dueAtUtc); if(Object.keys(cbChanges).length)await db.update(callbacks).set(cbChanges).where(eq(callbacks.id,job.callbackId)); }
+  await db.insert(stateChangeLog).values({loanId:job.loanId,fieldName:'followup_updated',previousValue:job,newValue:updated,reason:notes || null,changedBy:c.get('operatorUser') || 'operator'});
   return c.json(updated);
 });
 
 app.delete('/api/v1/schedules/:id', requireOperatorAuth, async (c) => {
   const jobId = c.req.param('id');
+  const job = await db.query.scheduledJobs.findFirst({where:(j,{eq})=>eq(j.id,jobId)});
+  if (!job) return c.json({error:'Follow-up not found'},404);
+  if(job.callbackId){
+    try{await updateCallback(job.callbackId,{status:'cancelled'},c.get('operatorUser')||'operator');return c.json({success:true,job:await db.query.scheduledJobs.findFirst({where:(j,{eq})=>eq(j.id,jobId)})});}
+    catch(error){if(error instanceof CallbackInputError)return c.json({error:error.message},error.status);throw error;}
+  }
+
   const [updated] = await db.update(scheduledJobs)
     .set({ status: 'cancelled', updatedAt: new Date() })
     .where(eq(scheduledJobs.id, jobId))
     .returning();
 
+  if(job.callbackId) await db.update(callbacks).set({status:'cancelled'}).where(eq(callbacks.id,job.callbackId));
+  await db.insert(stateChangeLog).values({loanId:job.loanId,fieldName:'followup_cancelled',previousValue:job,newValue:updated,changedBy:c.get('operatorUser') || 'operator'});
   return c.json({ success: true, job: updated });
 });
 
-// ─── SERVICING OUTBOX (LOCAL POC ADAPTER) ──────────────────────────────────
+// â”€â”€â”€ SERVICING OUTBOX (LOCAL POC ADAPTER) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/servicing-outbox', requireOperatorAuth, async (c) => {
   const list = await db.query.servicingOutbox.findMany({
     orderBy: [desc(servicingOutbox.createdAt)],
@@ -3033,11 +3103,11 @@ app.get('/api/v1/servicing-outbox', requireOperatorAuth, async (c) => {
       ...item,
       loan,
       borrower,
-      destinationLabel: 'Local PoC Servicing Adapter / outbox (PostgreSQL)'
+      destinationLabel:'Servicing record'
     };
   }));
 
-  return c.json(enriched);
+  return c.json(await filterAccountScope(enriched, c.req.query('scope')));
 });
 
 app.post('/api/v1/servicing-outbox/:id/retry', requireOperatorAuth, async (c) => {
@@ -3045,35 +3115,22 @@ app.post('/api/v1/servicing-outbox/:id/retry', requireOperatorAuth, async (c) =>
   const record = await db.query.servicingOutbox.findFirst({ where: (o, { eq }) => eq(o.id, outboxId) });
   if (!record) return c.json({ error: 'Outbox record not found' }, 404);
 
-  // Bounded retries: max 5 attempts
-  const currentRetries = record.retryCount ?? 0;
-  if (currentRetries >= 5) {
-    return c.json({
-      error: 'MAX_RETRIES_EXCEEDED',
-      message: 'Maximum retry limit of 5 attempts reached for this record. Manual review required.',
-      record
-    }, 400);
-  }
-
-  const nextAttempt = currentRetries + 1;
-  const now = new Date();
-
-  const [updated] = await db.update(servicingOutbox).set({
-    retryCount: nextAttempt,
-    deliveryStatus: 'delivered_local',
-    commitStatus: 'committed',
-    lastError: null,
-    updatedAt: now
-  }).where(eq(servicingOutbox.id, outboxId)).returning();
-
-  return c.json({
-    success: true,
-    message: 'Outbox record successfully redelivered to Local PoC adapter',
-    record: updated
-  });
+  try{return c.json(await deliverServicingFile(outboxId));}catch(error){return c.json({success:false,error:(error as Error).message},422);}
 });
 
-// ─── CALL ATTEMPTS & DETAILS ────────────────────────────────────────────────
+app.get('/api/v1/servicing-outbox/:id/export',requireOperatorAuth,async c=>{
+ const item=await db.query.servicingOutbox.findFirst({where:(o,{eq})=>eq(o.id,c.req.param('id'))});if(!item||item.validationStatus!=='valid')return c.json({error:'Valid servicing record not found'},404);
+ const payload=item.payload as any,outcome=payload?.outcome||payload?.structuredOutcome||{};
+ const summary=[String(payload?.disposition||outcome.disposition||'Servicing outcome recorded').replace(/_/g,' '),outcome.borrowerStatedReason,outcome.ptpAmount?`Promise to pay ${outcome.ptpAmount} on ${outcome.ptpDate||'date not recorded'}`:null,outcome.humanRouteRequired?'Human assistance required':null].filter(Boolean).join('. ');
+ return new Response(JSON.stringify({recordType:'prepared_servicing_record',recordedAt:item.createdAt,summary,payload,externalDeliveryConfirmed:false},null,2),{headers:{'Content-Type':'application/json','Content-Disposition':'attachment; filename="servicing-record.json"','Cache-Control':'no-store'}});
+});
+app.get('/api/v1/servicing-outbox/:id/receipt',requireOperatorAuth,async c=>{
+ const record=await db.query.servicingOutbox.findFirst({where:(o,{eq})=>eq(o.id,c.req.param('id'))});
+ if(!record?.externalReference)return c.json({error:'Deliver the outcome before downloading its receipt.'},404);
+ try{const content=await readServicingReceipt(record.externalReference);return new Response(content,{headers:{'Content-Type':'application/json','Content-Disposition':`attachment; filename="servicing-${record.id}.json"`}});}catch(error){return c.json({error:(error as Error).message},404);}
+});
+
+// â”€â”€â”€ CALL ATTEMPTS & DETAILS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/calls', requireOperatorAuth, async (c) => {
   const includeFixtures = c.req.query('includeFixtures') === 'true';
   const list = await db.query.callAttempts.findMany({
@@ -3083,7 +3140,7 @@ app.get('/api/v1/calls', requireOperatorAuth, async (c) => {
     orderBy: [desc(callAttempts.initiatedAt)],
     limit: 50
   });
-  return c.json(list);
+  return c.json(await filterAccountScope(list, c.req.query('scope')));
 });
 
 app.get('/api/v1/calls/:id', requireOperatorAuth, async (c) => {
@@ -3103,7 +3160,7 @@ app.get('/api/v1/calls/:id', requireOperatorAuth, async (c) => {
   return c.json({ attempt, changes, loan, borrower, evaluation });
 });
 
-// ─── CONVERSATION SESSIONS (PERSISTENT VAPI VOICE HISTORY) ─────────────────
+// â”€â”€â”€ CONVERSATION SESSIONS (PERSISTENT VAPI VOICE HISTORY) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/conversations', requireOperatorAuth, async (c) => {
   const loanId = c.req.query('loanId');
   const campaignId = c.req.query('campaignId');
@@ -3115,24 +3172,25 @@ app.get('/api/v1/conversations', requireOperatorAuth, async (c) => {
     limit
   });
 
+  const [relatedLoans,relatedBorrowers,relatedPhones,relatedCampaigns]=await Promise.all([
+    db.query.loans.findMany(),db.query.borrowers.findMany(),db.query.phoneNumbers.findMany(),db.query.campaigns.findMany(),
+  ]);
   const enriched = await Promise.all(sessions.map(async (s) => {
-    const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, s.loanId) });
-    const borrower = s.borrowerId
-      ? await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.id, s.borrowerId!) })
-      : (loan ? await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, loan.id) }) : null);
-    const phone = s.phoneNumberId ? await db.query.phoneNumbers.findFirst({ where: (p, { eq }) => eq(p.id, s.phoneNumberId!) }) : null;
-    const camp = s.campaignId ? await db.query.campaigns.findFirst({ where: (cp, { eq }) => eq(cp.id, s.campaignId!) }) : null;
+    const loan = relatedLoans.find(l=>l.id===s.loanId)||null;
+    const borrower = (s.borrowerId?relatedBorrowers.find(b=>b.id===s.borrowerId):relatedBorrowers.find(b=>b.loanId===s.loanId))||null;
+    const phone = relatedPhones.find(p=>p.id===s.phoneNumberId)||null;
+    const camp = relatedCampaigns.find(cp=>cp.id===s.campaignId)||null;
 
     return {
       ...s,
       loanNumber: loan?.loanNumber || '—',
-      borrowerName: borrower ? `${borrower.firstName} ${borrower.lastName}` : 'Unknown',
-      campaignName: camp?.name || 'Verified Contact Test Campaign',
+      borrowerName: borrower ? `${borrower.firstName} ${borrower.lastName}` : (s.participantContext as any)?.label || 'Not recorded',
+      campaignName: camp?.name || (s.sourceProvenance==='internal_team_test'?'Internal participant test':'Not recorded'),
       phoneMasked: phone ? maskPhoneE164(phone.phoneE164) : '—'
     };
   }));
 
-  return c.json(enriched);
+  return c.json(await filterAccountScope(enriched, c.req.query('scope')));
 });
 
 app.get('/api/v1/conversations/:id', requireOperatorAuth, async (c) => {
@@ -3142,7 +3200,7 @@ app.get('/api/v1/conversations/:id', requireOperatorAuth, async (c) => {
   });
   if (!session) return c.json({ error: 'Conversation session not found' }, 404);
 
-  const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, session.loanId) });
+  const loan = session.loanId ? await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, session.loanId!) }) : null;
   const borrower = session.borrowerId
     ? await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.id, session.borrowerId!) })
     : (loan ? await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, loan.id) }) : null);
@@ -3155,6 +3213,7 @@ app.get('/api/v1/conversations/:id', requireOperatorAuth, async (c) => {
   });
 
   return c.json({
+    handoff:await latestHandoff(session.id),
     session,
     loan,
     borrower,
@@ -3165,136 +3224,18 @@ app.get('/api/v1/conversations/:id', requireOperatorAuth, async (c) => {
 });
 
 app.post('/api/v1/conversations/start', requireOperatorAuth, async (c) => {
-  const body = await c.req.json();
-  const { loanId, campaignId, phoneNumberId, transportType = 'BROWSER_WEBRTC', vapiCallId } = body;
-  if (!loanId) return c.json({ error: 'loanId is required' }, 400);
-
-  const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
-  if (!loan) return c.json({ error: 'Loan not found' }, 404);
-
-  const borrower = await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, loan.id) });
-  const sessionId = `SESS-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-
-  const [session] = await db.insert(conversationSessions).values({
-    sessionId,
-    loanId: loan.id,
-    borrowerId: borrower?.id || null,
-    campaignId: campaignId || loan.campaignId || null,
-    phoneNumberId: phoneNumberId || null,
-    transportType,
-    vapiCallId: vapiCallId || null,
-    sessionStatus: 'connecting',
-    startedAt: new Date(),
-    transcript: [],
-    toolInvocations: []
-  }).returning();
-
-  // Log to stateChangeLog
-  await db.insert(stateChangeLog).values({
-    loanId: loan.id,
-    fieldName: 'conversation_session_started',
-    previousValue: null,
-    newValue: {
-      sessionId,
-      transportType,
-      loanNumber: loan.loanNumber,
-      borrowerName: borrower ? `${borrower.firstName} ${borrower.lastName}` : 'Unknown'
-    },
-    reason: 'Operator initiated voice test conversation',
-    sourceOfChange: 'browser_session',
-    phoneNumberId: phoneNumberId || null,
-    borrowerId: borrower?.id || null,
-    sessionId,
-    changedBy: (c as any).get('operatorUser') || 'mentor_operator'
-  }).catch(() => {});
-
-  return c.json({ success: true, session }, 201);
+  return app.request(new Request('http://localhost/api/v1/browser/sessions', { method: 'POST', headers: c.req.raw.headers, body: await c.req.text() }));
 });
 
 app.patch('/api/v1/conversations/:id', requireOperatorAuth, async (c) => {
-  const id = c.req.param('id');
-  const body = await c.req.json();
-  const { sessionStatus, transcript, toolInvocations, durationSeconds, vapiCallId } = body;
-
-  const existing = await db.query.conversationSessions.findFirst({
-    where: (cs, { or, eq }) => or(eq(cs.id, id), eq(cs.sessionId, id))
-  });
-  if (!existing) return c.json({ error: 'Session not found' }, 404);
-
-  const updates: Record<string, any> = { updatedAt: new Date() };
-  if (sessionStatus !== undefined) updates.sessionStatus = sessionStatus;
-  if (transcript !== undefined) updates.transcript = transcript;
-  if (toolInvocations !== undefined) updates.toolInvocations = toolInvocations;
-  if (durationSeconds !== undefined) updates.durationSeconds = Number(durationSeconds);
-  if (vapiCallId !== undefined) updates.vapiCallId = vapiCallId;
-
-  const [updated] = await db.update(conversationSessions)
-    .set(updates)
-    .where(eq(conversationSessions.id, existing.id))
-    .returning();
-
-  return c.json({ success: true, session: updated });
+  return app.request(new Request(`http://localhost/api/v1/browser/sessions/${c.req.param('id')}`, { method: 'PATCH', headers: c.req.raw.headers, body: await c.req.text() }));
 });
-
 app.post('/api/v1/conversations/:id/complete', requireOperatorAuth, async (c) => {
-  const id = c.req.param('id');
   const body = await c.req.json();
-  const {
-    transcript,
-    toolInvocations,
-    durationSeconds = 0,
-    disposition = 'BROWSER_CONVERSATION_COMPLETED',
-    dispositionNotes,
-    endOfCallReport,
-    recordingUrl
-  } = body;
-
-  const existing = await db.query.conversationSessions.findFirst({
-    where: (cs, { or, eq }) => or(eq(cs.id, id), eq(cs.sessionId, id))
-  });
-  if (!existing) return c.json({ error: 'Session not found' }, 404);
-
-  const now = new Date();
-  const [completed] = await db.update(conversationSessions)
-    .set({
-      sessionStatus: 'completed',
-      endedAt: now,
-      durationSeconds: Number(durationSeconds),
-      transcript: transcript !== undefined ? transcript : existing.transcript,
-      toolInvocations: toolInvocations !== undefined ? toolInvocations : existing.toolInvocations,
-      structuredDisposition: disposition,
-      dispositionNotes: dispositionNotes || null,
-      endOfCallReport: endOfCallReport || null,
-      recordingUrl: recordingUrl || null,
-      updatedAt: now
-    })
-    .where(eq(conversationSessions.id, existing.id))
-    .returning();
-
-  // Log to stateChangeLog
-  await db.insert(stateChangeLog).values({
-    loanId: existing.loanId,
-    fieldName: 'conversation_session_completed',
-    previousValue: { sessionStatus: existing.sessionStatus },
-    newValue: {
-      sessionId: existing.sessionId,
-      durationSeconds,
-      disposition,
-      turnCount: Array.isArray(completed.transcript) ? completed.transcript.length : 0,
-      toolCount: Array.isArray(completed.toolInvocations) ? completed.toolInvocations.length : 0
-    },
-    reason: dispositionNotes || 'Conversation completed successfully',
-    sourceOfChange: 'browser_session',
-    phoneNumberId: existing.phoneNumberId || null,
-    borrowerId: existing.borrowerId || null,
-    sessionId: existing.sessionId,
-    changedBy: (c as any).get('operatorUser') || 'mentor_operator'
-  }).catch(() => {});
-
-  return c.json({ success: true, session: completed });
+  return app.request(new Request(`http://localhost/api/v1/browser/sessions/${c.req.param('id')}`, { method: 'PATCH', headers: c.req.raw.headers, body: JSON.stringify({ ...body, ended: true }) }));
 });
 
-// ─── CALLBACKS & RESTRICTIONS ───────────────────────────────────────────────
+// â”€â”€â”€ CALLBACKS & RESTRICTIONS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/callbacks', requireOperatorAuth, async (c) => {
   const list = await db.query.callbacks.findMany({
     orderBy: [desc(callbacks.callbackScheduledDatetime)]
@@ -3308,7 +3249,7 @@ app.get('/api/v1/callbacks', requireOperatorAuth, async (c) => {
     const campaign = campaignMember ? await db.query.campaigns.findFirst({ where: (camp, { eq }) => eq(camp.id, campaignMember.campaignId) }) : null;
 
     const isScenario = cb.sourceType === 'QA_SCENARIO';
-    const isBorrowerRequested = cb.sourceType === 'BORROWER_REQUEST_FROM_REAL_CALL';
+    const isBorrowerRequested = ['BORROWER_REQUEST_FROM_REAL_CALL','BORROWER_REQUEST_FROM_BROWSER','SPECIALIST_CALLBACK'].includes(cb.sourceType);
     const isOperatorFollowup = cb.sourceType === 'OPERATOR_FOLLOWUP';
     const rawLoan = loan?.loanNumber || '';
     const maskedLoan = rawLoan.length > 4 ? `LN-****${rawLoan.slice(-4)}` : rawLoan;
@@ -3327,12 +3268,12 @@ app.get('/api/v1/callbacks', requireOperatorAuth, async (c) => {
       isOperatorFollowup,
       isBorrowerRequested,
       sourceLabel: isBorrowerRequested
-        ? 'Verified borrower request (Live Call)'
+        ? (cb.sourceType==='SPECIALIST_CALLBACK'?'Booked specialist callback':'Borrower-requested callback')
         : (isOperatorFollowup ? 'Operator scheduled follow-up' : 'Scenario test fixture (Non-dispatchable)')
     };
   }));
 
-  return c.json(enriched);
+  return c.json(await filterAccountScope(enriched, c.req.query('scope')));
 });
 
 app.post('/api/v1/callbacks', requireOperatorAuth, async (c) => {
@@ -3373,15 +3314,15 @@ app.post('/api/v1/callbacks', requireOperatorAuth, async (c) => {
   const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
   if (!loan) return c.json({ error: 'Loan not found' }, 404);
 
+  let scheduledDate:Date;
+  try {scheduledDate=callbackInstant(callbackScheduledDatetime);callbackTimezone(callbackTimezoneIana);} catch(error){return c.json({error:(error as Error).message},400);}
+  if(phoneNumberId && !(await db.query.phoneNumbers.findFirst({where:(p,{and,eq})=>and(eq(p.id,phoneNumberId),eq(p.loanId,loanId),eq(p.isActive,true))})))return c.json({error:'Selected contact must be active and belong to this account.'},422);
   const now = new Date();
-  const scheduledDate = new Date(callbackScheduledDatetime);
-  if (isNaN(scheduledDate.getTime())) {
-    return c.json({ error: 'Invalid callbackScheduledDatetime' }, 400);
-  }
 
   const operatorUser = c.get('operatorUser') || operator;
 
-  const [cb] = await db.insert(callbacks).values({
+  const saved=await db.transaction(async tx=>{
+  const [cb] = await tx.insert(callbacks).values({
     loanId,
     phoneNumberId: phoneNumberId || null,
     sourceCallAttemptId: null, // Operator-created callback has no source provider call
@@ -3394,8 +3335,9 @@ app.post('/api/v1/callbacks', requireOperatorAuth, async (c) => {
   }).returning();
 
   // Also create linked scheduled_job for operator callback follow-up
-  const [job] = await db.insert(scheduledJobs).values({
+  const [job] = await tx.insert(scheduledJobs).values({
     jobType: 'OPERATOR_SCHEDULED',
+    callbackId: cb.id,
     status: 'scheduled',
     campaignId: loan.campaignId || null,
     loanId,
@@ -3408,7 +3350,7 @@ app.post('/api/v1/callbacks', requireOperatorAuth, async (c) => {
   }).returning();
 
   // Audit state change
-  await db.insert(stateChangeLog).values({
+  await tx.insert(stateChangeLog).values({
     loanId,
     fieldName: 'operator_callback_created',
     previousValue: null,
@@ -3417,88 +3359,20 @@ app.post('/api/v1/callbacks', requireOperatorAuth, async (c) => {
     changedBy: operatorUser
   });
 
-  return c.json({ success: true, callback: cb, job }, 201);
+  return {callback:cb,job};
+  });
+  return c.json({ success: true, ...saved }, 201);
 });
 
-app.patch('/api/v1/callbacks/:id', requireOperatorAuth, async (c) => {
-  const id = c.req.param('id');
-  const body = await c.req.json().catch(() => ({}));
-  const {
-    callbackScheduledDatetime,
-    humanReadableNote,
-    status,
-    operator = 'operator',
-    sourceType,
-    source_type,
-    sourceCallAttemptId,
-    source_call_attempt_id,
-    loanId,
-    loan_id
-  } = body;
-
-  // Preserve provenance: reject tampering with sourceType, sourceCallAttemptId, or loanId
-  if (
-    sourceType !== undefined ||
-    source_type !== undefined ||
-    sourceCallAttemptId !== undefined ||
-    source_call_attempt_id !== undefined ||
-    loanId !== undefined ||
-    loan_id !== undefined
-  ) {
-    return c.json({
-      error: 'PROVENANCE_IMMUTABLE',
-      message: 'Callback provenance fields (sourceType, sourceCallAttemptId, loanId) cannot be altered on existing callbacks.'
-    }, 400);
-  }
-
-  const cb = await db.query.callbacks.findFirst({ where: (item, { eq }) => eq(item.id, id) });
-  if (!cb) return c.json({ error: 'Callback not found' }, 404);
-
-  const updateData: Record<string, any> = {};
-  if (callbackScheduledDatetime !== undefined) updateData.callbackScheduledDatetime = new Date(callbackScheduledDatetime);
-  if (humanReadableNote !== undefined) updateData.humanReadableNote = humanReadableNote;
-  if (status !== undefined) updateData.status = status;
-
-  const [updated] = await db.update(callbacks)
-    .set(updateData)
-    .where(eq(callbacks.id, id))
-    .returning();
-
-  const operatorUser = c.get('operatorUser') || operator;
-
-  // Audit
-  await db.insert(stateChangeLog).values({
-    loanId: cb.loanId,
-    fieldName: 'callback_rescheduled',
-    previousValue: { scheduled: cb.callbackScheduledDatetime, status: cb.status },
-    newValue: updateData,
-    changedAt: new Date(),
-    changedBy: operatorUser
-  });
-
-  return c.json(updated);
+app.patch('/api/v1/callbacks/:id', requireOperatorAuth, async c=>{
+  const body=await c.req.json().catch(()=>({}));
+  if(['sourceType','source_type','sourceCallAttemptId','source_call_attempt_id','loanId','loan_id'].some(key=>body[key]!==undefined))return c.json({error:'PROVENANCE_IMMUTABLE',message:'Callback source and account cannot be changed.'},400);
+  try{return c.json(await updateCallback(c.req.param('id'),body,c.get('operatorUser')||body.operator||'operator'));}
+  catch(error){if(error instanceof CallbackInputError)return c.json({error:error.message},error.status);throw error;}
 });
-
-app.delete('/api/v1/callbacks/:id', requireOperatorAuth, async (c) => {
-  const id = c.req.param('id');
-  const cb = await db.query.callbacks.findFirst({ where: (item, { eq }) => eq(item.id, id) });
-  if (!cb) return c.json({ error: 'Callback not found' }, 404);
-
-  const [updated] = await db.update(callbacks)
-    .set({ status: 'cancelled' })
-    .where(eq(callbacks.id, id))
-    .returning();
-
-  await db.insert(stateChangeLog).values({
-    loanId: cb.loanId,
-    fieldName: 'callback_cancelled',
-    previousValue: { status: cb.status },
-    newValue: { status: 'cancelled' },
-    changedAt: new Date(),
-    changedBy: 'operator'
-  });
-
-  return c.json({ success: true, callback: updated });
+app.delete('/api/v1/callbacks/:id', requireOperatorAuth, async c=>{
+  try{return c.json({success:true,callback:await updateCallback(c.req.param('id'),{status:'cancelled'},c.get('operatorUser')||'operator')});}
+  catch(error){if(error instanceof CallbackInputError)return c.json({error:error.message},error.status);throw error;}
 });
 
 app.get('/api/v1/v1-restrictions', requireOperatorAuth, async (c) => {
@@ -3512,62 +3386,39 @@ app.get('/api/v1/v1-restrictions', requireOperatorAuth, async (c) => {
   return c.json(enriched);
 });
 
-// ─── COMPLIANCE & SUPPRESSIONS ─────────────────────────────────────────────
+// â”€â”€â”€ COMPLIANCE & SUPPRESSIONS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/compliance/dnc', requireOperatorAuth, async (c) => {
-  const list = await db.query.dncRecords.findMany({
-    orderBy: [desc(dncRecords.requestedAt)]
+  const [list,contacts,accounts]=await Promise.all([db.query.dncRecords.findMany({orderBy:[desc(dncRecords.requestedAt)]}),db.query.phoneNumbers.findMany(),db.query.loans.findMany()]);
+  const records:any[]=[...list];
+  for(const phone of contacts.filter(p=>p.dnc&&p.isActive))if(!list.some(d=>d.isActive&&d.phoneNumberId===phone.id&&['number','both'].includes(d.scope)))records.push({id:`phone:${phone.id}`,loanId:phone.loanId,phoneNumberId:phone.id,scope:'number',source:'phone_record',requestedAt:null,recordedAt:phone.updatedAt,isActive:true});
+  const enriched=records.map(d=>{
+    const scenario=/scenario|fixture|^QA_/i.test(d.source||'');const contact=contacts.find(p=>p.id===d.phoneNumberId);
+    return {...d,loan:accounts.find(l=>l.id===d.loanId),numberMasked:contact?`•••• ${contact.phoneE164.slice(-4)}`:null,isScenarioData:scenario,sourceType:scenario?'SCENARIO_DATA':d.source==='browser_borrower_request'?'BROWSER_CONVERSATION':d.sourceCallAttemptId?'CALL_COMPLIANCE_EVENT':'CONTACT_RECORD',sourceLabel:scenario?'Campaign scenario':d.source==='browser_borrower_request'?'Recorded during browser conversation':d.source==='phone_record'?'Number-level flag on contact':d.sourceCallAttemptId?'Recorded during telephone call':humanizeSource(d.source)};
   });
-  const enriched = list.map(d => ({
-    ...d,
-    isScenarioData: d.sourceCallAttemptId === null,
-    sourceType: d.sourceCallAttemptId ? 'CALL_COMPLIANCE_EVENT' : 'SCENARIO_DATA',
-    sourceLabel: d.sourceCallAttemptId ? 'Recorded during call' : 'Scenario data (LN-100015 fixture)'
-  }));
-  return c.json(enriched);
+  return c.json(await filterAccountScope(enriched,c.req.query('scope')));
 });
+function humanizeSource(value:string){return String(value||'Recorded restriction').replace(/_/g,' ');}
 
 app.get('/api/v1/compliance/events', requireOperatorAuth, async (c) => {
   const list = await db.query.complianceEvents.findMany({
     orderBy: [desc(complianceEvents.createdAt)],
     limit: 100
   });
-  return c.json(list);
+  return c.json(await filterAccountScope(list, c.req.query('scope')));
 });
 
-// ─── HUMAN QUEUE WORKLIST & WORKFLOW MUTATIONS ─────────────────────────────
-app.get('/api/v1/human-queue', requireOperatorAuth, async (c) => {
-  const list = await db.query.humanEscalations.findMany({
-    orderBy: [desc(humanEscalations.priority), desc(humanEscalations.createdAt)]
-  });
-
-  const enriched = await Promise.all(list.map(async (item) => {
-    const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, item.loanId) });
-    const borrower = loan ? await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, loan.id) }) : null;
-    const campaignMember = loan ? await db.query.campaignMembers.findFirst({ where: (cm, { eq }) => eq(cm.loanId, loan.id) }) : null;
-    const campaign = campaignMember ? await db.query.campaigns.findFirst({ where: (camp, { eq }) => eq(camp.id, campaignMember.campaignId) }) : null;
-    const attempt = item.callAttemptId ? await db.query.callAttempts.findFirst({ where: (ca, { eq }) => eq(ca.id, item.callAttemptId!) }) : null;
-    const rawLoan = loan?.loanNumber || '';
-    const maskedLoan = rawLoan.length > 4 ? `LN-****${rawLoan.slice(-4)}` : rawLoan;
-
-    return {
-      ...item,
-      loan,
-      borrower,
-      campaign,
-      campaignName: campaign?.name || 'Standard Servicing Portfolio',
-      borrowerName: borrower ? `${borrower.firstName} ${borrower.lastName}` : (loan ? `Borrower ${loan.loanNumber}` : '—'),
-      maskedLoanNumber: maskedLoan,
-      attempt
-    };
-  }));
-
-  return c.json(enriched);
+// â”€â”€â”€ HUMAN QUEUE WORKLIST & WORKFLOW MUTATIONS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+app.get('/api/v1/human-queue',requireOperatorAuth,async c=>{
+ const [items,accounts,people,members,camps,contacts,phones]=await Promise.all([db.query.humanEscalations.findMany({orderBy:[humanEscalations.priority,desc(humanEscalations.createdAt)]}),db.query.loans.findMany(),db.query.borrowers.findMany(),db.query.campaignMembers.findMany(),db.query.campaigns.findMany(),db.query.qaEscalationRecipients.findMany(),db.query.phoneNumbers.findMany()]);
+ const rows=items.map(item=>{const loan=accounts.find(l=>l.id===item.loanId),borrower=people.find(b=>b.loanId===item.loanId&&b.isPrimary)||people.find(b=>b.loanId===item.loanId),member=members.find(m=>m.loanId===item.loanId);return {...item,loan,borrower,campaign:camps.find(c=>c.id===member?.campaignId),borrowerName:borrower?`${borrower.firstName} ${borrower.lastName}`:'Not recorded',maskedLoanNumber:loan?.loanNumber||'Not recorded',assignedContact:contacts.find(c=>c.id===item.assignedContactId),borrowerPhonesE164:phones.filter(p=>p.loanId===item.loanId&&p.isActive).map(p=>p.phoneE164)};});
+ return c.json(await filterAccountScope(rows,c.req.query('scope')));
 });
 
 app.patch('/api/v1/human-queue/:id', requireOperatorAuth, async (c) => {
   const id = c.req.param('id');
   const body = await c.req.json();
-  const { status, assignedTo, notes } = body;
+  const { status, assignedTo, assignedContactId, notes } = body;
+  if (status && !['pending','in_progress','resolved'].includes(status)) return c.json({error:'Invalid review status'},400);
 
   const escalation = await db.query.humanEscalations.findFirst({ where: (he, { eq }) => eq(he.id, id) });
   if (!escalation) return c.json({ error: 'Escalation not found' }, 404);
@@ -3579,7 +3430,7 @@ app.patch('/api/v1/human-queue/:id', requireOperatorAuth, async (c) => {
       updateData.resolvedAt = new Date();
     }
   }
-  if (assignedTo !== undefined) updateData.assignedTo = assignedTo;
+  if(assignedContactId!==undefined){if(!assignedContactId){updateData.assignedContactId=null;updateData.assignedTo=null;}else{const contact=await db.query.qaEscalationRecipients.findFirst({where:(r,{eq})=>eq(r.id,assignedContactId)});const phones=await db.query.phoneNumbers.findMany({where:(p,{eq})=>eq(p.loanId,escalation.loanId)});if(!contact?.isActive||phones.some(p=>p.isActive&&p.phoneE164===contact.phoneE164))return c.json({error:'Choose an active representative whose number differs from the borrower.'},422);updateData.assignedContactId=contact.id;updateData.assignedTo=contact.displayName;}}else if (assignedTo !== undefined) updateData.assignedTo = assignedTo;
   if (notes !== undefined) updateData.notes = notes;
 
   const [updated] = await db.update(humanEscalations)
@@ -3587,12 +3438,14 @@ app.patch('/api/v1/human-queue/:id', requireOperatorAuth, async (c) => {
     .where(eq(humanEscalations.id, id))
     .returning();
 
+  await db.insert(stateChangeLog).values({ loanId: escalation.loanId, fieldName: 'human_review_updated', previousValue: escalation, newValue: updated, reason: notes || null, changedBy: c.get('operatorUser') || 'operator' });
   return c.json(updated);
 });
 
 app.post('/api/v1/human-queue', requireOperatorAuth, async (c) => {
   const body = await c.req.json();
-  const { loanId, reason = 'MANUAL_OPERATOR_ESCALATION', priority = 3, notes = 'Escalated manually by operator' } = body;
+  const { loanId, reason = 'MANUAL_OPERATOR_ESCALATION', priority = escalationPriority(reason), notes = 'Escalated manually by operator' } = body;
+  if(!Number.isInteger(Number(priority))||Number(priority)<1||Number(priority)>5)return c.json({error:'Priority must be 1 through 5.'},400);
   if (!loanId) return c.json({ error: 'loanId is required' }, 400);
 
   const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
@@ -3621,7 +3474,7 @@ app.post('/api/v1/human-queue', requireOperatorAuth, async (c) => {
   return c.json({ success: true, escalation }, 201);
 });
 
-// ─── REAL PERSISTED SMS MESSAGES ───────────────────────────────────────────
+// â”€â”€â”€ REAL PERSISTED SMS MESSAGES â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/sms', requireOperatorAuth, async (c) => {
   const list = await db.query.smsMessages.findMany({
     orderBy: [desc(smsMessages.createdAt)],
@@ -3636,23 +3489,20 @@ app.get('/api/v1/sms', requireOperatorAuth, async (c) => {
     };
   }));
 
-  return c.json(enriched);
+  return c.json(await filterAccountScope(enriched, c.req.query('scope')));
 });
 
-// ─── OPERATIONAL AUDIT LOG & TIMELINE ──────────────────────────────────────
+// â”€â”€â”€ OPERATIONAL AUDIT LOG & TIMELINE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/audit/logs', requireOperatorAuth, async (c) => {
   const list = await db.query.stateChangeLog.findMany({
     orderBy: [desc(stateChangeLog.changedAt)],
     limit: 100
   });
 
-  const enriched = await Promise.all(list.map(async (log) => {
-    const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, log.loanId) });
-    return {
-      ...log,
-      loan
-    };
-  }));
+  const loanIds = [...new Set(list.map(log=>log.loanId).filter((id):id is string=>!!id))];
+  const relatedLoans = loanIds.length ? await db.query.loans.findMany({where:(l,{inArray})=>inArray(l.id,loanIds)}) : [];
+  const byId = new Map(relatedLoans.map(loan=>[loan.id,loan]));
+  const enriched = list.map(log=>({...log,loan:log.loanId?byId.get(log.loanId):undefined}));
 
   return c.json(enriched);
 });
@@ -3811,7 +3661,7 @@ app.get('/api/v1/audit/timeline', requireOperatorAuth, async (c) => {
   });
 });
 
-// ─── OPERATIONAL SETTINGS API (SIDEBAR VOICE & SMS CONTROLS) ─────────────────
+// â”€â”€â”€ OPERATIONAL SETTINGS API (SIDEBAR VOICE & SMS CONTROLS) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/settings', requireOperatorAuth, async (c) => {
   try {
     const settings = await OperationalSettingsService.getSettings();
@@ -3847,7 +3697,7 @@ app.patch('/api/v1/settings', requireOperatorAuth, async (c) => {
   }
 });
 
-// ─── OWNER-ATTESTED VERIFIED DESTINATIONS REGISTRY ─────────────────────────
+// â”€â”€â”€ OWNER-ATTESTED VERIFIED DESTINATIONS REGISTRY â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/destinations', requireOperatorAuth, async (c) => {
   const destinations = await DestinationRegistryService.listDestinations();
   return c.json({ success: true, count: destinations.length, destinations });
@@ -3878,7 +3728,7 @@ app.patch('/api/v1/destinations/:id/revoke', requireOperatorAuth, async (c) => {
   return c.json({ success: true, message: 'Destination revoked successfully' });
 });
 
-// ─── INTEGRATION HEALTH (TRUTHFUL SEPARATION OF STATES) ─────────────────────
+// â”€â”€â”€ INTEGRATION HEALTH (TRUTHFUL SEPARATION OF STATES) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/integrations/health', requireOperatorAuth, async (c) => {
   const vapiCheck = await VapiClient.getAssistant();
   const opSettings = await OperationalSettingsService.getSettings();
@@ -3964,7 +3814,7 @@ app.get('/api/v1/integrations/health', requireOperatorAuth, async (c) => {
   });
 });
 
-// ─── INTEGRATION TEST SMS ───────────────────────────────────────────────────
+// â”€â”€â”€ INTEGRATION TEST SMS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.post('/api/v1/integrations/test-sms', requireOperatorAuth, async (c) => {
   if (!isTwilioSmsEnabled()) {
     return c.json({
@@ -4001,7 +3851,7 @@ app.post('/api/v1/integrations/test-sms', requireOperatorAuth, async (c) => {
   }
 });
 
-// ─── INTEGRATION PREFLIGHT (READ-ONLY DRY RUN INSPECTION) ──────────────────
+// â”€â”€â”€ INTEGRATION PREFLIGHT (READ-ONLY DRY RUN INSPECTION) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.post('/api/v1/integrations/preflight', requireOperatorAuth, async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const rawAllowed = (config.ALLOWED_TEST_DESTINATIONS || '').split(',').map((s: string) => s.trim()).filter(Boolean);
@@ -4070,7 +3920,7 @@ app.post('/api/v1/integrations/preflight', requireOperatorAuth, async (c) => {
       'Content-Type': 'application/json'
     },
     payload: {
-      assistantId: config.VAPI_ASSISTANT_ID || 'e990ce6c-c8ef-4148-97e2-a680b465a66d',
+      assistantId: config.VAPI_ASSISTANT_ID,
       customer: {
         number: maskPhoneE164(testNumber)
       },
@@ -4135,7 +3985,7 @@ app.post('/api/v1/integrations/preflight', requireOperatorAuth, async (c) => {
   });
 });
 
-// ─── SUPERVISED QA READINESS GATE (READ-ONLY OPERATIONAL STATUS) ─────────────
+// â”€â”€â”€ SUPERVISED QA READINESS GATE (READ-ONLY OPERATIONAL STATUS) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.post('/api/v1/integrations/supervised-qa-readiness', requireOperatorAuth, async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const preflight = OneCallSafetyGate.evaluatePreflight(body.toNumber);
@@ -4166,7 +4016,7 @@ app.post('/api/v1/integrations/supervised-qa-readiness', requireOperatorAuth, as
     const dbPhones = dbDestinations.map(d => d.phoneE164);
     verifiedDestinations = Array.from(new Set([...envDestinations, ...dbPhones]));
   } catch {}
-  const canonicalAssistantId = process.env.VAPI_ASSISTANT_ID || config.VAPI_ASSISTANT_ID || 'e990ce6c-c8ef-4148-97e2-a680b465a66d';
+  const canonicalAssistantId = process.env.VAPI_ASSISTANT_ID || config.VAPI_ASSISTANT_ID;
   const isAssistantConfigured = Boolean(canonicalAssistantId);
 
   return c.json({
@@ -4200,11 +4050,11 @@ app.post('/api/v1/integrations/supervised-qa-readiness', requireOperatorAuth, as
   });
 });
 
-// ─── WEB VOICE QA CONFIGURATION & SESSION ──────────────────────────────────
+// â”€â”€â”€ WEB VOICE QA CONFIGURATION & SESSION â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/integrations/web-qa-config', requireOperatorAuth, async (c) => {
   const opSettings = await OperationalSettingsService.getSettings();
-  const assistantId = process.env.VAPI_ASSISTANT_ID || config.VAPI_ASSISTANT_ID || 'e990ce6c-c8ef-4148-97e2-a680b465a66d';
-  const isEnabled = opSettings.effective.browserTesting && isWebQaEnabled();
+  const assistantId = process.env.VAPI_ASSISTANT_ID || config.VAPI_ASSISTANT_ID;
+  const isEnabled = opSettings.effective.browserTesting;
   const publicKey = process.env.VAPI_PUBLIC_KEY || config.VAPI_PUBLIC_KEY || '';
   const publicKeyConfigured = Boolean(publicKey);
   const serverUrl = process.env.VAPI_QA_SERVER_URL || config.VAPI_QA_SERVER_URL || '';
@@ -4242,267 +4092,10 @@ app.get('/api/v1/integrations/web-qa-config', requireOperatorAuth, async (c) => 
 });
 
 app.post('/api/v1/integrations/web-qa-session', requireOperatorAuth, async (c) => {
-  const opSettings = await OperationalSettingsService.getSettings();
-  const isEnabled = opSettings.effective.browserTesting && isWebQaEnabled();
-  const assistantId = process.env.VAPI_ASSISTANT_ID || config.VAPI_ASSISTANT_ID || 'e990ce6c-c8ef-4148-97e2-a680b465a66d';
-  const publicKey = process.env.VAPI_PUBLIC_KEY !== undefined ? process.env.VAPI_PUBLIC_KEY : (config.VAPI_PUBLIC_KEY || '');
-  const serverUrl = process.env.VAPI_QA_SERVER_URL !== undefined ? process.env.VAPI_QA_SERVER_URL : (config.VAPI_QA_SERVER_URL || '');
-
-  if (!isEnabled) {
-    return c.json({
-      success: false,
-      error: 'WEB_QA_DISABLED',
-      message: opSettings.voiceMode !== 'BROWSER_TESTING'
-        ? `Browser Web Voice QA is disabled in Operational Controls (Voice Mode: ${opSettings.voiceMode}). Enable Browser Testing in the sidebar to start a session.`
-        : 'Browser Web Voice QA is disabled by environment configuration (VAPI_WEB_QA_MODE=disable).'
-    }, 423);
-  }
-
-  if (!publicKey) {
-    return c.json({
-      success: false,
-      error: 'MISSING_VAPI_PUBLIC_KEY',
-      message: 'VAPI_PUBLIC_KEY is required to initialize browser Vapi Web SDK.'
-    }, 400);
-  }
-
-  if (!assistantId) {
-    return c.json({
-      success: false,
-      error: 'MISSING_VAPI_ASSISTANT_ID',
-      message: 'VAPI_ASSISTANT_ID is required.'
-    }, 400);
-  }
-
-  const body = await c.req.json().catch(() => ({}));
-  const { campaignId, loanId, phoneNumberId } = body;
-
-  let syntheticContext: Record<string, any> = {
-    servicer_legal_name: 'Apex Mortgage Servicing',
-    borrower_first_name: 'Alex',
-    interaction_reference: 'WEB-VOICE-001'
-  };
-
-  let memberContext: Record<string, any> | null = null;
-
-  if (campaignId || loanId) {
-    if (!campaignId) {
-      return c.json({ success: false, error: 'CAMPAIGN_REQUIRED', message: 'campaignId is required when selecting a specific member.' }, 400);
-    }
-    if (!loanId) {
-      return c.json({ success: false, error: 'LOAN_REQUIRED', message: 'loanId is required when campaign is specified.' }, 400);
-    }
-
-    const camp = await db.query.campaigns.findFirst({ where: (cp, { eq }) => eq(cp.id, campaignId) });
-    if (!camp) {
-      return c.json({ success: false, error: 'CAMPAIGN_NOT_FOUND', message: 'Campaign not found' }, 404);
-    }
-
-    const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
-    if (!loan) {
-      return c.json({ success: false, error: 'LOAN_NOT_FOUND', message: 'Loan not found' }, 404);
-    }
-
-    const isMember = (loan.campaignId && loan.campaignId === campaignId) || await db.query.campaignMembers.findFirst({
-      where: (cm, { and, eq }) => and(eq(cm.campaignId, campaignId), eq(cm.loanId, loanId))
-    });
-    if (!isMember) {
-      return c.json({
-        success: false,
-        error: 'LOAN_NOT_IN_CAMPAIGN',
-        message: 'The selected loan is not a member of the selected campaign.'
-      }, 400);
-    }
-
-    const borrower = await db.query.borrowers.findFirst({ where: (b, { eq }) => eq(b.loanId, loan.id) });
-
-    let phone = phoneNumberId
-      ? await db.query.phoneNumbers.findFirst({ where: (p, { eq }) => eq(p.id, phoneNumberId) })
-      : null;
-    if (!phone) {
-      phone = await db.query.phoneNumbers.findFirst({
-        where: (p, { and, eq }) => and(eq(p.loanId, loan.id), eq(p.isPrimary, true))
-      });
-    }
-
-    const now = new Date();
-    const dncAcc = await db.query.dncRecords.findFirst({
-      where: (d, { eq, and }) => and(eq(d.loanId, loan.id), eq(d.isActive, true))
-    });
-    const v1 = await db.query.v1Restrictions.findMany({
-      where: (v, { eq, and }) => and(eq(v.loanId, loan.id), eq(v.isActive, true))
-    });
-    const cbs = await db.query.callbacks.findMany({
-      where: (cb, { and, eq }) => and(eq(cb.loanId, loan.id), eq(cb.status, 'scheduled'))
-    });
-    const recentAttempts = await db.query.callAttempts.findMany({
-      where: (ca, { eq }) => eq(ca.loanId, loan.id),
-      orderBy: [desc(callAttempts.initiatedAt)],
-      limit: 5
-    });
-
-    let evalOutcome = null;
-    if (phone) {
-      evalOutcome = PreDialGate.evaluate({
-        loan: {
-          id: loan.id,
-          dpd: loan.dpd,
-          isBankrupt: loan.isBankrupt,
-          isLitigation: loan.isLitigation,
-          isDeceased: loan.isDeceased,
-          hasLossMitigation: loan.hasLossMitigation,
-          hasActiveDispute: loan.hasActiveDispute,
-          contactAttemptCount: loan.contactAttemptCount,
-          priorityScore: loan.priorityScore
-        },
-        phone: {
-          id: phone.id,
-          phoneE164: phone.phoneE164,
-          lineType: phone.lineType,
-          tcpaConsent: phone.tcpaConsent,
-          dnc: phone.dnc,
-          timezoneIana: phone.timezoneIana,
-          isHygieneVerified: phone.isHygieneVerified,
-          isVerified: phone.isVerified,
-          preferredContactWindowStart: phone.preferredContactWindowStart,
-          preferredContactWindowEnd: phone.preferredContactWindowEnd
-        },
-        campaign: {
-          id: camp.id,
-          dpdMin: camp.dpdMin || 1,
-          dpdMax: camp.dpdMax || 59,
-          maxAttempts: camp.maxAttempts || 3,
-          dailyCap: camp.dailyCap || 2,
-          weeklyCap: camp.weeklyCap || 6,
-          cooldownHours: camp.cooldownHours || 4
-        },
-        accountDnc: !!dncAcc,
-        numberDnc: phone.dnc,
-        activeV1Restrictions: v1 as any,
-        pendingCallbacks: cbs as any,
-        recentCallAttempts: recentAttempts as any,
-        activeConcurrentCalls: 0
-      }, now);
-    }
-
-    const interactionRef = `QA-${loan.loanNumber}-${Date.now().toString().slice(-4)}`;
-
-    syntheticContext = {
-      servicer_legal_name: 'Apex Mortgage Servicing',
-      assistant_display_name: 'Alex',
-      borrower_first_name: borrower?.firstName || 'Borrower',
-      borrower_last_name: borrower?.lastName || '',
-      loan_number_masked: loan.loanNumber ? maskPhoneE164(loan.loanNumber) : '****',
-      past_due_amount: loan.pastDueAmount ? `$${loan.pastDueAmount}` : '$0.00',
-      total_to_cure: loan.totalToCure ? `$${loan.totalToCure}` : '$0.00',
-      days_past_due: String(loan.dpd ?? 0),
-      delinquency_bucket: loan.delinquencyBucket || '1-30',
-      interaction_reference: interactionRef,
-      preferred_language: borrower?.preferredLanguage || 'en',
-      loan_id: loan.id,
-      campaign_id: camp.id,
-      borrower_id: borrower?.id || null,
-      phone_number_id: phone?.id || null
-    };
-
-    memberContext = {
-      campaignId: camp.id,
-      campaignName: camp.name,
-      loanId: loan.id,
-      loanNumber: loan.loanNumber,
-      borrowerName: borrower ? `${borrower.firstName} ${borrower.lastName}` : 'Unassigned',
-      borrowerFirstName: borrower?.firstName || 'Borrower',
-      dpd: loan.dpd,
-      pastDueAmount: loan.pastDueAmount,
-      totalToCure: loan.totalToCure,
-      phoneE164: phone ? maskPhoneE164(phone.phoneE164) : null,
-      phoneLineType: phone?.lineType || null,
-      phoneId: phone?.id || null,
-      interactionReference: interactionRef,
-      eligibility: evalOutcome ? {
-        eligible: evalOutcome.eligible,
-        finalResult: evalOutcome.finalResult,
-        allBlockingReasons: evalOutcome.allBlockingReasons
-      } : null
-    };
-  }
-
-  return c.json({
-    success: true,
-    assistantId,
-    publicKey,
-    serverUrl: serverUrl || null,
-    serverUrlConfigured: Boolean(serverUrl),
-    toolCallbacksAvailable: Boolean(serverUrl),
-    toolWarning: !serverUrl
-      ? 'WEB_QA_BLOCKED_TOOL_WEBHOOK_NOT_CONFIGURED: Assistant tool callbacks will not execute locally without a public serverUrl.'
-      : null,
-    syntheticContext,
-    memberContext
-  });
+  return app.request(new Request('http://localhost/api/v1/browser/sessions', { method: 'POST', headers: c.req.raw.headers, body: await c.req.text() }));
 });
+app.post('/api/v1/integrations/web-qa-session/complete', requireOperatorAuth, c => c.json({ error: 'Use the persisted browser session completion endpoint.' }, 410));
 
-app.post('/api/v1/integrations/web-qa-session/complete', requireOperatorAuth, async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const { campaignId, loanId, phoneNumberId, transcript = [], durationSeconds = 0, disposition = 'BROWSER_CONVERSATION_COMPLETED', notes } = body;
-
-  const runId = `SIM-QA-${Date.now().toString().slice(-6)}`;
-  let loan = null;
-  if (loanId) {
-    loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
-  }
-
-  // Create isolated QA run record
-  if (loan) {
-    await db.insert(qaSimulationRuns).values({
-      runId,
-      loanId: loan.id,
-      phoneNumberId: phoneNumberId || null,
-      selectedOutcome: 'BROWSER_VOICE_QA',
-      normalizedDisposition: disposition,
-      status: 'completed',
-      gatePassed: true,
-      simulationBanner: 'BROWSER VOICE QA — NO PSTN CALL OR SMS WAS SENT',
-      zeroNetworkCallsVerified: true,
-      simulatedTranscript: typeof transcript === 'string' ? transcript : JSON.stringify(transcript),
-      simulatedBy: 'operator',
-      derivedActions: {
-        campaignId: campaignId || null,
-        durationSeconds,
-        turnCount: Array.isArray(transcript) ? transcript.length : 0,
-        notes: notes || null
-      }
-    }).catch((e) => console.error('Error inserting qaSimulationRun:', e));
-
-    // Also record audit entry in stateChangeLog for the lifecycle timeline
-    await db.insert(stateChangeLog).values({
-      loanId: loan.id,
-      entityName: 'qa_browser_voice_session',
-      entityId: loan.id,
-      fieldName: 'browser_voice_session_completed',
-      oldValue: null,
-      newValue: {
-        runId,
-        campaignId: campaignId || null,
-        loanNumber: loan.loanNumber,
-        disposition,
-        durationSeconds,
-        turnCount: Array.isArray(transcript) ? transcript.length : 0,
-        transport: 'BROWSER_WEBRTC',
-        telephonyEgress: 'NONE'
-      },
-      changedBy: 'operator'
-    }).catch((e) => console.error('Error inserting stateChangeLog:', e));
-  }
-
-  return c.json({
-    success: true,
-    runId,
-    message: 'Browser Voice QA session recorded in isolated QA storage.'
-  });
-});
-
-// ─── SUPERVISED QA DISPATCH ENDPOINT (FAIL-CLOSED SAFETY GATE) ─────────────
 app.post('/api/v1/integrations/dispatch-supervised-call', requireOperatorAuth, async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const operatorUser = (c as any).get('operatorUser') || 'operator';
@@ -4517,7 +4110,7 @@ app.post('/api/v1/integrations/dispatch-supervised-call', requireOperatorAuth, a
   return c.json(result.body, result.status as any);
 });
 
-// ─── INTEGRATION WEBHOOK REHEARSAL (DETERMINISTIC SANDBOXED VERIFICATION) ──
+// â”€â”€â”€ INTEGRATION WEBHOOK REHEARSAL (DETERMINISTIC SANDBOXED VERIFICATION) â”€â”€
 app.post('/api/v1/integrations/webhook-rehearsal', requireOperatorAuth, async (c) => {
   // Capture operational counts before rehearsal
   const beforeCounts = {
@@ -4656,7 +4249,74 @@ app.post('/api/v1/integrations/webhook-rehearsal', requireOperatorAuth, async (c
   });
 });
 
-// ─── 1C: WEBHOOK HANDLERS ──────────────────────────────────────────────────
+// â”€â”€â”€ 1C: WEBHOOK HANDLERS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+app.post('/api/v1/webhooks/browser/:sessionId/:token', async (c) => {
+  const id = c.req.param('sessionId');
+  if (!validBrowserSignature(id, c.req.param('token'))) return c.json({ error: 'Invalid browser callback signature' }, 401);
+  const session = await db.query.conversationSessions.findFirst({ where: (s, { eq }) => eq(s.sessionId, id) });
+  if (!session || Date.now() - session.startedAt.getTime() > 2 * 3600000 && !safeCompare(c.req.header('x-internal-report-secret'),config.VAPI_WEBHOOK_SECRET)) return c.json({ error: 'Browser session expired' }, 403);
+  const raw = await c.req.text();
+  if (raw.length > 256 * 1024) return c.json({ error: 'Payload too large' }, 413);
+  let body: any;
+  try { body = sanitizePayload(JSON.parse(raw)); } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+  const message = body.message || body;
+  if (message.call?.type && message.call.type !== (session.transportType==='PSTN'?'outboundPhoneCall':'webCall')) return c.json({ error: 'Only browser calls may use this callback' }, 403);
+  if (session.vapiCallId && message.call?.id && session.vapiCallId !== message.call.id) return c.json({ error: 'Call does not match browser session' }, 403);
+  if (message.call?.id && !session.vapiCallId) await db.update(conversationSessions).set({ vapiCallId: message.call.id }).where(eq(conversationSessions.id, session.id));
+  await closingProviderEvent(session,message);
+  if(message.type==='status-update'&&message.status==='in-progress')await db.update(conversationSessions).set({sessionStatus:'connected'}).where(eq(conversationSessions.id,session.id));
+  if (message.type === 'tool-calls') {
+    const results = [];
+    for (const tool of message.toolCallList || []) {
+      const name = tool.function?.name;
+      const path = browserToolNames[name];
+      if (!path || !tool.id) { results.push({ toolCallId: tool.id, result: JSON.stringify({ success: false, error: 'Unsupported tool' }) }); continue; }
+      const externalId = `browser:${id}:tool:${tool.id}`;
+      const [claim] = await db.insert(providerWebhookEvents).values({ provider: 'vapi', eventType: 'browser-tool', externalId, payloadHash: externalId, rawPayload: { status: 'processing' } }).onConflictDoNothing().returning();
+      if (!claim) {
+        const prior = await db.query.providerWebhookEvents.findFirst({ where: (e, { eq }) => eq(e.externalId, externalId) });
+        results.push({ toolCallId: tool.id, result: JSON.stringify((prior?.rawPayload as any)?.result || { success: false, error: 'Tool execution already in progress; no duplicate action was created.' }) }); continue;
+      }
+      let args = tool.function?.arguments || {};
+      if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = {}; } }
+      const response = await app.request(new Request(`http://localhost/api/v1/tools/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-vapi-secret': config.VAPI_WEBHOOK_SECRET }, body: JSON.stringify({ ...args, callAttemptId: id, loanId: session.loanId }) }));
+      const result = await response.json();
+      await db.update(providerWebhookEvents).set({ rawPayload: { result }, processedAt: new Date() }).where(eq(providerWebhookEvents.id, claim.id));
+      results.push({ toolCallId: tool.id, result: JSON.stringify(result) });
+    }
+    return c.json({ results });
+  }
+  if (message.type === 'end-of-call-report') {
+    await cancelPendingHandoff(session.id);
+    const reportId = `browser:${id}:end-of-call-report`;
+    const [claim] = await db.insert(providerWebhookEvents).values({ provider: 'vapi', eventType: 'browser-report', externalId: reportId, payloadHash: reportId, rawPayload: message }).onConflictDoNothing().returning();
+    if (!claim){const summary=providerSummary(message);if(summary)await db.update(conversationSessions).set({participantContext:{...(session.participantContext as any||{}),providerSentiment:providerSentiment(message)},summary,summarySource:'vapi_structured_output',endOfCallReport:message,updatedAt:new Date()}).where(eq(conversationSessions.id,session.id));return c.json({received:true,duplicate:true});}
+    const messages = message.artifact?.messages || message.messages;
+    const transcript = Array.isArray(messages) ? messages.filter((m: any) => ['assistant','bot','user'].includes(m.role)).map((m: any) => ({ role: m.role==='bot'?'assistant':m.role, text: sanitizeText(m.message || m.content || ''), timestamp: m.time })) : session.transcript;
+    const isFailure = /error|failed/.test(message.endedReason || '');
+    const receipt=browserReceipt({...session,sessionStatus:isFailure?'failed':'completed'},Array.isArray(transcript)?transcript:[],message.analysis?.structuredData?.disposition||session.structuredDisposition);
+    const generatedSummary=providerSummary(message);
+    if(session.transportType==='PSTN'){const attemptId=(session.participantContext as any)?.authorizedTelephoneAttemptId;if(attemptId)await db.update(callAttempts).set({callStatus:isFailure?'failed':'completed',endedAt:new Date(),disposition:receipt.disposition,isRightPartyContact:!!(session.participantContext as any)?.browserNameVerified,transcriptText:transcript?.map((t:any)=>`${t.role}: ${t.text}`).join('\n'),sentiment:providerSentiment(message)?.label||null}).where(eq(callAttempts.id,attemptId));}
+    await db.update(conversationSessions).set({participantContext:{...(session.participantContext as any||{}),providerSentiment:providerSentiment(message)}, endOfCallReport: message, recordingUrl: message.artifact?.recordingUrl || message.recordingUrl || null,
+      transcript: Array.isArray(transcript)&&transcript.length?transcript:session.transcript, summary: generatedSummary||session.summary||receipt.summary,
+      summarySource:generatedSummary?'vapi_structured_output':session.summarySource||'local_receipt',
+      structuredOutcome:(session.participantContext as any)?.browserNameVerified&&receipt.disposition?.startsWith('RPC_')?{...(message.analysis?.structuredData||session.structuredOutcome||{}),rpc:true}:message.analysis?.structuredData||session.structuredOutcome,
+      dispositionNotes: session.dispositionNotes,
+      structuredDisposition: receipt.disposition,
+      durationSeconds: Math.max(0, Math.round(Number(message.durationSeconds) || session.durationSeconds || 0)),
+      sessionStatus: isFailure ? 'failed' : 'completed', endedAt: new Date(), updatedAt: new Date() }).where(eq(conversationSessions.id, session.id));
+    if(session.loanId&&message.analysis?.structuredData?.disposition){
+      try{await saveBrowserOutcome(session.id,message.analysis.structuredData.disposition,message.analysis.structuredData,message.analysis?.summary||'');}
+      catch(error){
+        await db.insert(stateChangeLog).values({loanId:session.loanId,sessionId:id,fieldName:'browser_outcome_requires_review',newValue:{error:(error as Error).message},changedBy:'vapi_provider'});
+        await db.insert(humanEscalations).values({loanId:session.loanId,reason:'POST_CONVERSATION_REVIEW',notes:`Browser ${id}: ${(error as Error).message}`});
+      }
+    }
+    await db.insert(stateChangeLog).values({ loanId: session.loanId, sessionId: id, fieldName: 'browser_provider_report_received', newValue: { status: isFailure ? 'failed' : 'completed', hasSummary: !!message.analysis?.summary }, changedBy: 'vapi_provider' });
+  }
+  return c.json({ received: true });
+});
+
 app.post('/api/v1/webhooks/vapi', async (c) => {
   try {
     const authHeader = c.req.header('x-vapi-secret');
@@ -4695,7 +4355,7 @@ app.post('/api/v1/webhooks/vapi', async (c) => {
       return c.json({ error: 'Invalid payload' }, 400);
     }
 
-    const externalId = body.message?.call?.id || body.id || `vapi-${Date.now()}`;
+    const externalId = `${eventType}:${vapiCallId || body.id || crypto.randomUUID()}`;
     const payloadHash = `${eventType}-${externalId}-${Date.now()}`;
 
     // Find associated call attempt if exists
@@ -4728,6 +4388,16 @@ app.post('/api/v1/webhooks/vapi', async (c) => {
         return c.json({ processed: false, duplicate: true, eventType });
       }
       throw insertErr;
+    }
+
+    const browserSession = vapiCallId ? await db.query.conversationSessions.findFirst({ where: (s, { eq }) => eq(s.vapiCallId, vapiCallId) }) : null;
+    if (browserSession && eventType === 'end-of-call-report') {
+      const report = body.message || body;
+      await db.update(conversationSessions).set({ endOfCallReport: report, recordingUrl: report.artifact?.recordingUrl || report.recordingUrl || null,
+        summary: sanitizeText(report.analysis?.summary || '') || null,
+        structuredOutcome: report.analysis?.structuredData || browserSession.structuredOutcome,
+        structuredDisposition: report.analysis?.structuredData?.disposition || browserSession.structuredDisposition,
+        sessionStatus: 'completed', endedAt: new Date(), updatedAt: new Date() }).where(eq(conversationSessions.id, browserSession.id));
     }
 
     // Handle call lifecycle and end-of-call report
@@ -4789,9 +4459,13 @@ app.post('/api/v1/webhooks/vapi', async (c) => {
   }
 });
 
+app.post('/api/v1/sms-messages/:id/sync',requireOperatorAuth,async c=>{try{return c.json(await reconcileSmsDelivery(c.req.param('id')));}catch(error){return c.json({error:(error as Error).message},502);}});
 app.post('/api/v1/webhooks/twilio/status', async (c) => {
   try {
     const body = await c.req.parseBody();
+    const signature=c.req.header('x-twilio-signature');
+    const callbackUrl=`${new URL(config.PUBLIC_BASE_URL).origin}/api/v1/webhooks/twilio/status`;
+    if(!config.TWILIO_AUTH_TOKEN||!signature||!twilio.validateRequest(config.TWILIO_AUTH_TOKEN,signature,callbackUrl,body as Record<string,string>))return c.text('Invalid provider signature',401);
     const callSid = body['CallSid'] as string;
     const callStatus = body['CallStatus'] as string;
     const messageSid = body['MessageSid'] as string;
@@ -4817,9 +4491,10 @@ app.post('/api/v1/webhooks/twilio/status', async (c) => {
       const sms = await db.query.smsMessages.findFirst({
         where: (s, { eq }) => eq(s.twilioMessageSid, messageSid)
       });
-      if (sms) {
+      if(sms&&['queued','sending','sent','delivered','undelivered','failed'].includes(messageStatus)&&!['delivered','undelivered','failed'].includes(sms.status)&&({queued:0,sending:1,sent:2,delivered:3,undelivered:3,failed:3} as Record<string,number>)[messageStatus]>=(({queued:0,accepted:0,sending:1,sent:2} as Record<string,number>)[sms.status]??0)){
+        await db.execute(sql`UPDATE payment_links SET status=${messageStatus} WHERE provider_message_sid=${messageSid}`);
         await db.update(smsMessages).set({
-          status: messageStatus || 'delivered',
+          status: messageStatus,
           deliveredAt: messageStatus === 'delivered' ? new Date() : sms.deliveredAt
         }).where(eq(smsMessages.id, sms.id));
       }
@@ -4831,7 +4506,7 @@ app.post('/api/v1/webhooks/twilio/status', async (c) => {
   }
 });
 
-// ─── VAPI TOOL ENDPOINTS (CALLED BY VOICE AGENT) ───────────────────────────
+// â”€â”€â”€ VAPI TOOL ENDPOINTS (CALLED BY VOICE AGENT) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function isQaCallContext(callAttemptId?: string, rawBody?: any): boolean {
   if (!callAttemptId && !rawBody) return false;
   const idStr = String(callAttemptId || rawBody?.callAttemptId || rawBody?.interactionReference || '').trim();
@@ -5018,9 +4693,9 @@ app.post('/api/v1/tools/send-payment-link', requireProviderAuth, async (c) => {
   }
 
   const targetLoanId = attempt.loanId;
-  const phone = await db.query.phoneNumbers.findFirst({ where: (p, { eq }) => eq(p.loanId, targetLoanId) });
+  const phone = attempt.phoneNumberId ? await db.query.phoneNumbers.findFirst({ where: (p, { eq }) => eq(p.id, attempt.phoneNumberId!) }) : null;
 
-  const destination = config.VERIFIED_PHONE_NUMBER || phone?.phoneE164 || '';
+  const destination = phone?.phoneE164 || '';
   if (!destination) {
     return c.json({ success: false, error: 'No destination phone number found' }, 400);
   }
@@ -5265,7 +4940,7 @@ app.post('/api/v1/tools/log-disposition', requireProviderAuth, async (c) => {
   return c.json({ success: true });
 });
 
-// ─── QA SCENARIO MANAGEMENT & C10 COOLDOWN DEMONSTRATION ───────────────────
+// â”€â”€â”€ QA SCENARIO MANAGEMENT & C10 COOLDOWN DEMONSTRATION â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/qa/cooldown-demo', requireOperatorAuth, async (c) => {
   const elapsedRaw = c.req.query('elapsedHours');
   const cooldownRaw = c.req.query('cooldownHours');
@@ -5606,7 +5281,7 @@ app.delete('/api/v1/qa/scenarios/:loanId', requireOperatorAuth, async (c) => {
   return c.json({ success: true, deletedLoanId: loanId });
 });
 
-// ─── QA SIMULATION WORKFLOWS (ISOLATED RUNNER) ─────────────────────────────
+// â”€â”€â”€ QA SIMULATION WORKFLOWS (ISOLATED RUNNER) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.get('/api/v1/qa/simulation-scenarios', requireOperatorAuth, async (c) => {
   const baselineLoans = await db.query.loans.findMany({
     where: (l, { like }) => like(l.loanNumber, 'LN-%'),

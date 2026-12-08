@@ -18,6 +18,8 @@ import { sql } from 'drizzle-orm';
 export const campaigns = pgTable('campaigns', {
   id: uuid('id').defaultRandom().primaryKey(),
   name: text('name').notNull(),
+  recordPurpose: text('record_purpose').notNull().default('operational'),
+  requireVerifiedContact: boolean('require_verified_contact').notNull().default(false),
   description: text('description'),
   cohortLabel: text('cohort_label'),
   dpdMin: integer('dpd_min').notNull().default(1),
@@ -79,12 +81,16 @@ export const loans = pgTable('loans', {
   id: uuid('id').defaultRandom().primaryKey(),
   campaignId: uuid('campaign_id').references(() => campaigns.id),
   loanNumber: text('loan_number').notNull().unique(),
+  recordPurpose: text('record_purpose').notNull().default('operational'),
   servicerId: text('servicer_id').notNull().default('SERVICER-01'),
   productType: text('product_type').default('Conventional 30Y Fixed'),
-  interestRate: numeric('interest_rate', { precision: 6, scale: 4 }).default('0.0650'),
-  upb: numeric('upb', { precision: 14, scale: 2 }).default('285000.00'),
-  piPayment: numeric('pi_payment', { precision: 10, scale: 2 }).default('1801.40'),
+  interestRate: numeric('interest_rate', { precision: 6, scale: 4 }),
+  upb: numeric('upb', { precision: 14, scale: 2 }),
+  piPayment: numeric('pi_payment', { precision: 10, scale: 2 }),
   dpd: integer('dpd').notNull(),
+  servicingTimezone: text('servicing_timezone'),
+  dpdBaseline: integer('dpd_baseline'),
+  dpdAsOfDate: date('dpd_as_of_date'),
   delinquencyBucket: text('delinquency_bucket').notNull(),
   pastDueAmount: numeric('past_due_amount', { precision: 10, scale: 2 }).notNull(),
   totalToCure: numeric('total_to_cure', { precision: 10, scale: 2 }).notNull(),
@@ -102,7 +108,7 @@ export const loans = pgTable('loans', {
   hasActiveDispute: boolean('has_active_dispute').notNull().default(false),
   isScra: boolean('is_scra').notNull().default(false),
   hasLegalTrigger: boolean('has_legal_trigger').notNull().default(false),
-  priorityScore: numeric('priority_score', { precision: 5, scale: 2 }).default('50.00'),
+  priorityScore: numeric('priority_score', { precision: 5, scale: 2 }),
   contactAttemptCount: integer('contact_attempt_count').notNull().default(0),
   lastContactDate: timestamp('last_contact_date', { withTimezone: true }),
   lastContactOutcome: text('last_contact_outcome'),
@@ -262,10 +268,12 @@ export const callAttempts = pgTable('call_attempts', {
 // ─── PTP COMMITMENTS ───────────────────────────────────────────────────────
 export const ptpCommitments = pgTable('ptp_commitments', {
   id: uuid('id').defaultRandom().primaryKey(),
-  callAttemptId: uuid('call_attempt_id').references(() => callAttempts.id).notNull(),
+  callAttemptId: uuid('call_attempt_id').references(() => callAttempts.id),
+  conversationSessionId: uuid('conversation_session_id').references(() => conversationSessions.id),
   loanId: uuid('loan_id').references(() => loans.id).notNull(),
   amount: numeric('amount', { precision: 10, scale: 2 }).notNull(),
   promisedDate: date('promised_date').notNull(),
+  promisedTimezoneIana: text('promised_timezone_iana'),
   status: text('status').notNull().default('pending'),
   paymentConfirmedAt: timestamp('payment_confirmed_at', { withTimezone: true }),
   paymentConfirmationSource: text('payment_confirmation_source'),
@@ -275,9 +283,11 @@ export const ptpCommitments = pgTable('ptp_commitments', {
 
 // ─── CALLBACKS ─────────────────────────────────────────────────────────────
 export const callbacks = pgTable('callbacks', {
+  assignedContactId:uuid('assigned_contact_id').references(()=>qaEscalationRecipients.id),
   id: uuid('id').defaultRandom().primaryKey(),
   loanId: uuid('loan_id').references(() => loans.id).notNull(),
   phoneNumberId: uuid('phone_number_id').references(() => phoneNumbers.id),
+  conversationSessionId: uuid('conversation_session_id').references(() => conversationSessions.id),
   sourceCallAttemptId: uuid('source_call_attempt_id').references(() => callAttempts.id),
   sourceType: text('source_type').notNull().default('BORROWER_REQUEST_FROM_REAL_CALL'), // BORROWER_REQUEST_FROM_REAL_CALL, OPERATOR_FOLLOWUP, QA_SCENARIO
   callbackRequestedAt: timestamp('callback_requested_at', { withTimezone: true }).notNull(),
@@ -349,6 +359,8 @@ export const humanEscalations = pgTable('human_escalations', {
   priority: integer('priority').notNull().default(5),
   status: text('status').notNull().default('pending'),
   assignedTo: text('assigned_to'),
+  assignedContactId: uuid('assigned_contact_id').references(()=>qaEscalationRecipients.id),
+  conversationSessionId: uuid('conversation_session_id').references(()=>conversationSessions.id),
   notes: text('notes'),
   resolvedAt: timestamp('resolved_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -413,11 +425,13 @@ export const stateChangeLog = pgTable('state_change_log', {
 export const conversationSessions = pgTable('conversation_sessions', {
   id: uuid('id').defaultRandom().primaryKey(),
   sessionId: text('session_id').notNull().unique(), // e.g. SESS-20261123-XXXX
-  loanId: uuid('loan_id').references(() => loans.id).notNull(),
+  loanId: uuid('loan_id').references(() => loans.id),
   borrowerId: uuid('borrower_id').references(() => borrowers.id),
   campaignId: uuid('campaign_id').references(() => campaigns.id),
   phoneNumberId: uuid('phone_number_id').references(() => phoneNumbers.id),
   transportType: text('transport_type').notNull().default('BROWSER_WEBRTC'), // BROWSER_WEBRTC, PSTN
+  participantContext: jsonb('participant_context'),
+  sourceProvenance: text('source_provenance').notNull().default('legacy_unverified'),
   vapiCallId: text('vapi_call_id'),
   sessionStatus: text('session_status').notNull().default('connecting'), // connecting, connected, in_progress, completed, failed
   startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
@@ -428,6 +442,9 @@ export const conversationSessions = pgTable('conversation_sessions', {
   recordingUrl: text('recording_url'),
   endOfCallReport: jsonb('end_of_call_report'),
   structuredDisposition: text('structured_disposition'),
+  structuredOutcome: jsonb('structured_outcome'),
+  summary: text('summary'),
+  summarySource: text('summary_source'),
   dispositionNotes: text('disposition_notes'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull()
@@ -445,6 +462,7 @@ export const scheduledJobs = pgTable('scheduled_jobs', {
   status: text('status').notNull().default('scheduled'), // scheduled, claimed, running, dispatched, blocked_at_execution, provider_failed, completed, cancelled, dispatch_blocked_phase3, dispatch_blocked_phase4
   campaignId: uuid('campaign_id').references(() => campaigns.id),
   loanId: uuid('loan_id').references(() => loans.id).notNull(),
+  callbackId: uuid('callback_id').references(() => callbacks.id),
   phoneNumberId: uuid('phone_number_id').references(() => phoneNumbers.id),
   dueAtUtc: timestamp('due_at_utc', { withTimezone: true }).notNull(),
   originalLocalDatetime: text('original_local_datetime'),
@@ -495,7 +513,8 @@ export const callOverrideAudits = pgTable('call_override_audits', {
 // ─── SERVICING OUTBOX (LOCAL POC ADAPTER) ──────────────────────────────────
 export const servicingOutbox = pgTable('servicing_outbox', {
   id: uuid('id').defaultRandom().primaryKey(),
-  callAttemptId: uuid('call_attempt_id').references(() => callAttempts.id).notNull(),
+  callAttemptId: uuid('call_attempt_id').references(() => callAttempts.id),
+  conversationSessionId: uuid('conversation_session_id').references(() => conversationSessions.id),
   loanId: uuid('loan_id').references(() => loans.id).notNull(),
   referenceNumber: text('reference_number').notNull(),
   adapterTarget: text('adapter_target').notNull().default('LOCAL_POC_ADAPTER'),
@@ -503,15 +522,28 @@ export const servicingOutbox = pgTable('servicing_outbox', {
   payload: jsonb('payload').notNull(),
   validationStatus: text('validation_status').notNull().default('valid'), // valid, invalid
   commitStatus: text('commit_status').notNull().default('committed'), // committed, pending, failed
-  deliveryStatus: text('delivery_status').notNull().default('delivered_local'), // delivered_local, synced_external, failed
+  deliveryStatus: text('delivery_status').notNull().default('saved_locally'),
+  externalReference: text('external_reference'),
+  lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
+  nextRetryAt: timestamp('next_retry_at', { withTimezone: true }),
   retryCount: integer('retry_count').notNull().default(0),
   lastError: text('last_error'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull()
 }, (table) => [
+  uniqueIndex('servicing_outbox_browser_session_unique').on(table.conversationSessionId).where(sql`${table.conversationSessionId} IS NOT NULL`),
   index('so_loan_idx').on(table.loanId),
   index('so_attempt_idx').on(table.callAttemptId)
 ]);
+
+export const paymentLinks=pgTable('payment_links',{
+  id:uuid('id').defaultRandom().primaryKey(),tokenHash:text('token_hash').notNull().unique(),
+  loanId:uuid('loan_id').notNull().references(()=>loans.id),conversationSessionId:uuid('conversation_session_id').references(()=>conversationSessions.id),
+  callAttemptId:uuid('call_attempt_id').references(()=>callAttempts.id),phoneNumberId:uuid('phone_number_id').notNull().references(()=>phoneNumbers.id),
+  requestKey:text('request_key').notNull().unique(),amount:numeric('amount',{precision:10,scale:2}).notNull(),currency:text('currency').notNull().default('USD'),
+  expiresAt:timestamp('expires_at',{withTimezone:true}).notNull(),status:text('status').notNull().default('preparing'),providerMessageSid:text('provider_message_sid'),
+  consentRecordedAt:timestamp('consent_recorded_at',{withTimezone:true}).notNull(),createdAt:timestamp('created_at',{withTimezone:true}).notNull().defaultNow(),error:text('error'),
+});
 
 // ─── QA SCENARIO BATCHES ────────────────────────────────────────────────────
 export const qaScenarioBatches = pgTable('qa_scenario_batches', {
@@ -576,6 +608,12 @@ export const operationalSettings = pgTable('operational_settings', {
 export const qaEscalationRecipients = pgTable('qa_escalation_recipients', {
   id: uuid('id').defaultRandom().primaryKey(),
   agentKey: text('agent_key').notNull().unique(), // 'AGENT_A', 'AGENT_B'
+  handoffEnabled:boolean('handoff_enabled').notNull().default(false),
+  routingRank:integer('routing_rank').notNull().default(50),
+  timezoneIana:text('timezone_iana').notNull().default('Asia/Kolkata'),
+  workingDays:jsonb('working_days').notNull().default(sql`'[1,2,3,4,5,6]'::jsonb`),
+  availableStart:text('available_start').notNull().default('09:00'),
+  availableEnd:text('available_end').notNull().default('18:00'),
   displayName: text('display_name').notNull(), // 'QA Test Agent A', 'QA Test Agent B'
   phoneE164: text('phone_e164').notNull(),
   phoneMasked: text('phone_masked').notNull(),
@@ -606,3 +644,27 @@ export const verifiedCallDestinations = pgTable('verified_call_destinations', {
 
 
 
+
+// Staff acceptance and both participant joins are tracked separately from the AI call.
+export const humanHandoffs = pgTable('human_handoffs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  conversationSessionId: uuid('conversation_session_id').notNull().unique().references(()=>conversationSessions.id),
+  escalationId: uuid('escalation_id').notNull().references(()=>humanEscalations.id),
+  contactId: uuid('contact_id').notNull().references(()=>qaEscalationRecipients.id),
+  status: text('status').notNull().default('reserved'),
+  humanCallSid: text('human_call_sid'), borrowerCallSid: text('borrower_call_sid'), conferenceSid: text('conference_sid'),
+  humanJoinedAt: timestamp('human_joined_at',{withTimezone:true}), borrowerJoinedAt: timestamp('borrower_joined_at',{withTimezone:true}),
+  createdAt: timestamp('created_at',{withTimezone:true}).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at',{withTimezone:true}).notNull().defaultNow(),
+  expiresAt: timestamp('expires_at',{withTimezone:true}).notNull().default(sql`now()+interval '3 minutes'`),
+  failureReason: text('failure_reason'),
+},table=>[index('handoff_contact_status_idx').on(table.contactId,table.status)]);
+
+export const specialistBookings = pgTable('specialist_bookings', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  contactId: uuid('contact_id').notNull().references(()=>qaEscalationRecipients.id),
+  callbackId: uuid('callback_id').references(()=>callbacks.id),
+  conversationSessionId: uuid('conversation_session_id').references(()=>conversationSessions.id),
+  startsAt: timestamp('starts_at',{withTimezone:true}).notNull(), endsAt: timestamp('ends_at',{withTimezone:true}).notNull(),
+  status: text('status').notNull().default('reserved'), createdAt: timestamp('created_at',{withTimezone:true}).notNull().defaultNow(),
+},table=>[index('specialist_booking_contact_time_idx').on(table.contactId,table.startsAt,table.endsAt)]);

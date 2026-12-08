@@ -30,10 +30,10 @@ export class EscalationContactService {
   static async listContacts(includeInactive = false): Promise<EscalationContactRecord[]> {
     const rows = await db.query.qaEscalationRecipients.findMany({
       where: includeInactive ? undefined : (r, { eq }) => eq(r.isActive, true),
-      orderBy: (r, { asc }) => [asc(r.createdAt)]
+      orderBy: (r, { asc }) => [asc(r.routingRank),asc(r.createdAt)]
     });
 
-    return rows.map(r => ({
+    return rows.map(r => ({...r,
       id: r.id,
       contactKey: r.agentKey,
       displayName: r.displayName,
@@ -82,7 +82,7 @@ export class EscalationContactService {
     }).returning();
 
     return {
-      id: created.id,
+      ...created,id: created.id,
       contactKey: created.agentKey,
       displayName: created.displayName,
       phoneE164: created.phoneE164,
@@ -97,7 +97,7 @@ export class EscalationContactService {
   /**
    * Update an existing contact (edit name, notes, or toggle active status).
    */
-  static async updateContact(id: string, data: {
+  static async updateContact(id: string, data: {handoffEnabled?:boolean;routingRank?:number;timezoneIana?:string;workingDays?:any;availableStart?:string;availableEnd?:string;
     displayName?: string;
     isActive?: boolean;
     notes?: string;
@@ -110,6 +110,13 @@ export class EscalationContactService {
     const updates: Partial<typeof qaEscalationRecipients.$inferInsert> = {
       updatedAt: new Date()
     };
+    if(data.handoffEnabled!==undefined){if(typeof data.handoffEnabled!=='boolean')throw new Error('Handoff enabled must be a boolean');updates.handoffEnabled=data.handoffEnabled;}
+    if(data.routingRank!==undefined){if(!Number.isInteger(Number(data.routingRank))||Number(data.routingRank)<0)throw new Error('Routing rank must be a non-negative integer');updates.routingRank=Number(data.routingRank);}
+    if(data.timezoneIana!==undefined){new Intl.DateTimeFormat('en',{timeZone:data.timezoneIana}).format();updates.timezoneIana=data.timezoneIana;}
+    if(data.workingDays!==undefined){const days=typeof data.workingDays==='string'?data.workingDays.split(',').map((d:string)=>Number(d.trim())):data.workingDays;if(!Array.isArray(days)||!days.length||days.some((d:any)=>!Number.isInteger(d)||d<0||d>6))throw new Error('Use working day numbers 0 through 6');updates.workingDays=[...new Set(days)];}
+    const start=data.availableStart??existing.availableStart,end=data.availableEnd??existing.availableEnd;
+    if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(start)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(end)||start>=end)throw new Error('Use ordered same-day staff hours in HH:mm');
+    if(data.availableStart!==undefined)updates.availableStart=start;if(data.availableEnd!==undefined)updates.availableEnd=end;
     if (data.displayName !== undefined) updates.displayName = data.displayName.trim();
     if (data.isActive !== undefined) updates.isActive = data.isActive;
     if (data.notes !== undefined) updates.notes = data.notes.trim();
@@ -120,7 +127,7 @@ export class EscalationContactService {
       .returning();
 
     return {
-      id: updated.id,
+      ...updated,id: updated.id,
       contactKey: updated.agentKey,
       displayName: updated.displayName,
       phoneE164: updated.phoneE164,

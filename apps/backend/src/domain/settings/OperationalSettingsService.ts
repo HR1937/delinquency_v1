@@ -1,3 +1,4 @@
+import {authorizedTelephoneEnabled} from '../accounts/AuthorizedTelephone';
 import { db } from '../../db/client';
 import { operationalSettings, stateChangeLog } from '../../db/schema';
 import { config, isTwilioSmsEnabled } from '../../config';
@@ -23,6 +24,7 @@ export interface EffectiveSettings {
   };
   ceilings: {
     productionCallsEnabled: boolean;
+    authorizedTelephoneTesting: boolean;
     twilioSmsMode: string;
     campaignAutodispatchEnabled: boolean;
     verifiedCallDestinationsCount: number;
@@ -69,7 +71,7 @@ export class OperationalSettingsService {
     const twilioSmsEnabled = isTwilioSmsEnabled();
 
     // Lock reasons
-    const outboundLockReason = !productionCallsEnabled
+    const outboundLockReason = !productionCallsEnabled&&!authorizedTelephoneEnabled()
       ? 'DEPLOYMENT_CEILING_LOCKED: Outbound PSTN calling is disabled by server safety ceiling (PRODUCTION_CALLS_ENABLED=false).'
       : null;
 
@@ -83,9 +85,8 @@ export class OperationalSettingsService {
 
     // Effective runtime states
     // Legacy test override support: if process.env.VAPI_WEB_QA_MODE === 'disable', browser testing effective is false
-    const webQaEnvDisabled = process.env.VAPI_WEB_QA_MODE === 'disable';
-    const effectiveBrowserTesting = persistedVoiceMode === 'BROWSER_TESTING' && !webQaEnvDisabled;
-    const effectiveOutboundCalls = persistedVoiceMode === 'OUTBOUND_CALLS' && productionCallsEnabled;
+    const effectiveBrowserTesting = persistedVoiceMode === 'BROWSER_TESTING';
+    const effectiveOutboundCalls = persistedVoiceMode === 'OUTBOUND_CALLS' && (productionCallsEnabled||authorizedTelephoneEnabled());
     const effectiveSms = persistedSmsEnabled && twilioSmsEnabled;
     const effectiveAutodispatch = persistedAutodispatch && Boolean(config.CAMPAIGN_AUTODISPATCH_ENABLED);
 
@@ -100,7 +101,7 @@ export class OperationalSettingsService {
         campaignAutodispatch: effectiveAutodispatch
       },
       ceilings: {
-        productionCallsEnabled,
+        productionCallsEnabled,authorizedTelephoneTesting:authorizedTelephoneEnabled(),
         twilioSmsMode: process.env.TWILIO_SMS_MODE || config.TWILIO_SMS_MODE,
         campaignAutodispatchEnabled: Boolean(config.CAMPAIGN_AUTODISPATCH_ENABLED),
         verifiedCallDestinationsCount: Array.isArray(config.VERIFIED_CALL_DESTINATIONS_E164) ? config.VERIFIED_CALL_DESTINATIONS_E164.length : 0
@@ -119,6 +120,9 @@ export class OperationalSettingsService {
     payload: OperationalSettingsPayload,
     operator: string = 'operator'
   ): Promise<{ success: boolean; data?: EffectiveSettings; error?: string; reason?: string; message?: string }> {
+    for (const key of ['smsEnabled', 'campaignAutodispatchEnabled'] as const) {
+      if (payload[key] !== undefined && typeof payload[key] !== 'boolean') return { success: false, error: 'INVALID_SETTING', message: `${key} must be a boolean.` };
+    }
     const current = await this.getSettings();
 
     // 1. Validate requested voiceMode

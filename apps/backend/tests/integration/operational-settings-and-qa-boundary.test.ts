@@ -22,7 +22,7 @@ import { OperationalSettingsService } from '../../src/domain/settings/Operationa
 describe('Operational Sidebar Controls & QA Execution Boundary Suite', () => {
   const vapiHeaders = {
     'Content-Type': 'application/json',
-    'x-vapi-secret': config.VAPI_WEBHOOK_SECRET || 'vapi_poc_webhook_secret_2026'
+    'x-vapi-secret': config.VAPI_WEBHOOK_SECRET
   };
 
   let cleanLoanId: string;

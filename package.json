@@ -11,11 +11,13 @@
     "dev:frontend": "bun run --cwd apps/frontend dev",
     "dev": "bun run --cwd apps/backend dev",
     "build": "bun run --cwd packages/contracts build && bun run --cwd apps/backend build && bun run --cwd apps/frontend build",
-    "test": "bun test --parallel=1 apps/backend/tests",
+    "test": "bun --env-file=.env.test test apps/backend/tests",
+    "test:workflows": "bun --env-file=.env.test test apps/backend/tests/unit/browser-channel.test.ts apps/backend/tests/unit/eligibility.test.ts apps/backend/tests/unit/contacts-campaigns.test.ts apps/backend/tests/integration/operations-workflow.test.ts apps/backend/tests/integration/membership-contact-integrity.test.ts apps/backend/tests/integration/internal-browser.test.ts apps/backend/tests/unit/telephone-destination.test.ts apps/backend/tests/integration/browser-test-workspace.test.ts apps/backend/tests/integration/morning-call-workflow.test.ts",
     "db:generate": "bun run --cwd apps/backend db:generate",
     "db:push": "bun run --cwd apps/backend db:push",
     "db:migrate": "bun run --cwd apps/backend db:migrate",
-    "db:seed": "bun run --cwd apps/backend db:seed"
+    "db:seed": "bun run --cwd apps/backend db:seed",
+    "test:frontend": "bun test apps/frontend/tests"
   },
   "devDependencies": {
     "playwright": "^1.64.1"

@@ -1,3 +1,4 @@
+import { isReferenceAccount,isBrowserTestAccount } from '../domain/accounts/RecordProvenance';
 import { db } from '../db/client';
 import {
   scheduledJobs,
@@ -16,6 +17,9 @@ import { eq, and, lte, desc, sql } from 'drizzle-orm';
 import { PreDialGate } from '../domain/eligibility/PreDialGate';
 import { VapiClient } from '../providers/vapi/VapiClient';
 import { config } from '../config';
+import { OperationalSettingsService } from '../domain/settings/OperationalSettingsService';
+import { DestinationRegistryService } from '../domain/settings/DestinationRegistryService';
+import { evaluateContact } from '../domain/eligibility/EvaluationService';
 
 export interface SchedulerHeartbeat {
   status: 'running' | 'idle' | 'stopped';
@@ -100,6 +104,7 @@ export class DurableJobScheduler {
   static async pollAndExecute() {
     this.lastPolledAt = new Date();
     try {
+      await this.recoverStaleJobs();
       // Keep claiming and executing until no due jobs remain
       let job = await this.claimNextDueJob();
       while (job) {
@@ -114,6 +119,11 @@ export class DurableJobScheduler {
   }
 
   static async processJob(job: any) {
+    // Re-read and atomically enter execution. A cancelled/completed or already-running job cannot be resurrected.
+    const [executionJob]=await db.update(scheduledJobs).set({status:'running',updatedAt:new Date()}).where(and(eq(scheduledJobs.id,job.id),sql`${scheduledJobs.status} IN ('scheduled','claimed')`)).returning();
+    if(!executionJob)return;
+    job=executionJob;
+
     const now = new Date();
     const jobId = job.id;
     const loanId = job.loanId || job.loan_id;
@@ -121,35 +131,30 @@ export class DurableJobScheduler {
     const phoneNumberId = job.phoneNumberId || job.phone_number_id;
     const campaignIdFromJob = job.campaignId || job.campaign_id;
 
-    console.log(`[DurableJobScheduler] Processing job ${jobId} (type: ${jobType}, loanId: ${loanId})`);
-
-    // Scenario callback guardrail: Seeded scenario fixtures must never be dispatched by production poller
-    const sourceCallId = job.sourceCallAttemptId || job.source_call_attempt_id;
-    let linkedCallback = null;
-    if (loanId) {
-      linkedCallback = await db.query.callbacks.findFirst({
-        where: (cb, { eq }) => eq(cb.loanId, loanId)
-      });
+    const origin=await db.query.loans.findFirst({where:(l,{eq})=>eq(l.id,loanId)});
+    const linked=job.callbackId?await db.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,job.callbackId)}):null;
+    if(linked&&linked.status!=='scheduled'){
+      await db.update(scheduledJobs).set({status:linked.status==='completed'?'completed':'cancelled',updatedAt:now}).where(and(eq(scheduledJobs.id,jobId),eq(scheduledJobs.status,'running')));return;
     }
-
-    const isExplicitScenario = jobType === 'SCENARIO_TEST' ||
-      job.scheduledBy === 'scenario_fixture' ||
-      (linkedCallback && linkedCallback.sourceType === 'QA_SCENARIO');
-
-    if (isExplicitScenario) {
-      console.log(`[DurableJobScheduler] Job ${jobId} held: Scenario callback fixture is non-dispatchable by production poller`);
-      await db.update(scheduledJobs).set({
-        status: 'scenario_hold',
-        blockedAtExecutionReason: 'Scenario callback fixture is non-dispatchable by production poller',
-        updatedAt: now
-      }).where(eq(scheduledJobs.id, jobId));
+    if((origin&&isReferenceAccount(origin)&&!isBrowserTestAccount(origin))||jobType==='SCENARIO_TEST'||job.scheduledBy==='scenario_fixture'||linked?.sourceType==='QA_SCENARIO'){
+      await db.update(scheduledJobs).set({status:'scenario_hold',blockedAtExecutionReason:'Reference or scenario work is preserved and is not eligible for operational dispatch.',updatedAt:now}).where(and(eq(scheduledJobs.id,jobId),eq(scheduledJobs.status,'running')));return;
+    }
+    if(origin&&isBrowserTestAccount(origin)){
+      let status='awaiting_operator',reason='Browser-only test work. Open the account and start browser audio; telephone dispatch is prohibited.';
+      try{const current=await evaluateContact(loanId,campaignIdFromJob||undefined,phoneNumberId||undefined,'browser');if(!current.evaluation.eligible){status='blocked_at_execution';reason=current.evaluation.reason||'Example contact is blocked.';}}catch(error){status='blocked_at_execution';reason=(error as Error).message;}
+      await db.update(scheduledJobs).set({status,blockedAtExecutionReason:reason,claimedByWorker:null,leaseExpiresAt:null,updatedAt:now}).where(and(eq(scheduledJobs.id,jobId),eq(scheduledJobs.status,'running')));return;
+    }
+    const settings = await OperationalSettingsService.getSettings();
+    if (!settings.effective.outboundCalls) {
+      let status='awaiting_operator';
+      let reason=settings.effective.browserTesting?'Due for operator-initiated browser conversation. No telephone call dispatched.':'Voice channels are disabled. Enable a channel and review this follow-up.';
+      if(settings.effective.browserTesting){
+        try{const current=await evaluateContact(loanId,campaignIdFromJob||undefined,phoneNumberId||undefined,'browser');if(!current.evaluation.eligible){status='blocked_at_execution';reason=current.evaluation.reason||'Current contact eligibility is blocked.';}}
+        catch(error){status='blocked_at_execution';reason=(error as Error).message;}
+      }
+      await db.update(scheduledJobs).set({status,blockedAtExecutionReason:reason,claimedByWorker:null,leaseExpiresAt:null,updatedAt:now}).where(and(eq(scheduledJobs.id,jobId),eq(scheduledJobs.status,'running')));
       return;
     }
-
-    // Mark as running
-    await db.update(scheduledJobs)
-      .set({ status: 'running', updatedAt: now })
-      .where(eq(scheduledJobs.id, jobId));
 
     // Reload loan, borrower, phone, campaign, DNC, V1, callbacks, call attempts
     const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
@@ -189,7 +194,7 @@ export class DurableJobScheduler {
     const campaignId = job.campaignId || job.campaign_id || loan.campaignId;
     let camp = campaignId ? await db.query.campaigns.findFirst({ where: (cp, { eq }) => eq(cp.id, campaignId) }) : null;
     if (!camp) {
-      camp = await db.query.campaigns.findFirst();
+      await db.update(scheduledJobs).set({status:'blocked_at_execution',blockedAtExecutionReason:'No campaign is linked to this follow-up. Select a campaign before telephone execution.',updatedAt:now}).where(eq(scheduledJobs.id,jobId));return;
     }
 
     // Safety: If job is automated campaign run, ensure campaign is active
@@ -298,16 +303,26 @@ export class DurableJobScheduler {
       return;
     }
 
-    // Safety Guardrail: No live outbound voice calls or real SMS are permitted.
-    // The due job has survived fresh gate evaluation and is marked as 'dispatch_blocked_phase3'.
-    // It remains safely held without creating false call attempts or calling provider APIs.
-    console.log(`[DurableJobScheduler] Job ${jobId} eligible; dispatch is blocked under integration readiness safety guardrail`);
-    await db.update(scheduledJobs).set({
-      status: 'dispatch_blocked_phase3',
-      blockedAtExecutionReason: 'DISPATCH_BLOCKED_PHASE3: Live voice dispatch is prohibited during integration readiness.',
-      lastEvaluationSnapshot: evalResult as any,
-      updatedAt: now
-    }).where(eq(scheduledJobs.id, jobId));
+    const currentSettings = await OperationalSettingsService.getSettings();
+    const destinationApproved = await DestinationRegistryService.isDestinationVerified(phone.phoneE164);
+    if (!camp || !['ready','active','running'].includes(camp.status) || !currentSettings.effective.campaignAutodispatch || !destinationApproved) {
+      await db.update(scheduledJobs).set({ status:'blocked_at_execution', blockedAtExecutionReason: !camp ? 'Select the campaign for this follow-up.' : !['ready','active','running'].includes(camp.status) ? 'Campaign is paused, completed, or not ready.' : !destinationApproved ? 'Telephone destination authorization is missing.' : 'Automatic dispatch is disabled. Operator review required.', updatedAt:now }).where(eq(scheduledJobs.id,jobId));
+      return;
+    }
+    const fresh = await evaluateContact(loan.id, camp.id, phone.id, 'telephone');
+    if (!fresh.evaluation.eligible) {
+      await db.update(scheduledJobs).set({status:'blocked_at_execution',blockedAtExecutionReason:fresh.evaluation.reason,lastEvaluationSnapshot:fresh.evaluation,updatedAt:now}).where(eq(scheduledJobs.id,jobId));return;
+    }
+    const [attempt] = await db.insert(callAttempts).values({loanId:loan.id,borrowerId:borrower?.id,campaignId:camp.id,phoneNumberId:phone.id,referenceNumber:`CALL-${crypto.randomUUID()}`,dialedPhoneE164:phone.phoneE164,callMode:'NORMAL_DIAL',initiationSource:'SCHEDULED_JOB',callStatus:'initiated'}).returning();
+    try {
+      const result = await VapiClient.initiateOutboundCall({toNumber:phone.phoneE164,customerName:borrower ? `${borrower.firstName} ${borrower.lastName}` : undefined,contextVariables:{scheduled_job_id:jobId,loan_id:loan.id,borrower_id:borrower?.id,callAttemptId:attempt.id,borrower_first_name:borrower?.firstName,amount_past_due:loan.pastDueAmount,total_to_cure:loan.totalToCure,days_past_due:String(loan.dpd)}});
+      if (!result.success || !result.callId) throw new Error(result.error || 'Provider did not acknowledge the call.');
+      await db.update(callAttempts).set({vapiCallId:result.callId}).where(eq(callAttempts.id,attempt.id));
+      await db.update(scheduledJobs).set({status:'dispatched',dispatchedAt:new Date(),resultingCallAttemptId:attempt.id,blockedAtExecutionReason:null,updatedAt:new Date()}).where(eq(scheduledJobs.id,jobId));
+    } catch(error:any) {
+      await db.update(callAttempts).set({callStatus:'tech_failure',isTechnicalFailure:true,failureDetail:error.message,endedAt:new Date()}).where(eq(callAttempts.id,attempt.id));
+      await db.update(scheduledJobs).set({status:'provider_failed',resultingCallAttemptId:attempt.id,blockedAtExecutionReason:`Provider dispatch failed or acknowledgement is uncertain. Review before retrying: ${error.message}`,updatedAt:new Date()}).where(eq(scheduledJobs.id,jobId));
+    }
   }
 
   /**

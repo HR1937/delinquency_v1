@@ -18,6 +18,7 @@ import {
 } from '../../src/db/schema';
 import { eq, inArray } from 'drizzle-orm';
 import { config } from '../../src/config';
+import { assertDisposableTestDatabase } from '../test-cleanup';
 import { DurableJobScheduler } from '../../src/jobs/DurableJobScheduler';
 import { QaSimulator } from '../../src/domain/qa/QaSimulator';
 import { sanitizePayload, passesLuhn } from '../../src/utils/sanitizer';
@@ -32,7 +33,7 @@ describe('Phase 4: End-to-End QA Simulation, Reliability & Local API Safety', ()
   const createdCallbackIds: string[] = [];
 
   beforeAll(async () => {
-    console.log('PHASE4 DB URL:', process.env.DATABASE_URL);
+    assertDisposableTestDatabase();
     // Clean up any leftover test callbacks for LN-100001
     const baselineLoan = await db.query.loans.findFirst({
       where: (l, { eq }) => eq(l.loanNumber, 'LN-100001')
@@ -43,8 +44,8 @@ describe('Phase 4: End-to-End QA Simulation, Reliability & Local API Safety', ()
     testLoanId = baselineLoan.id;
     testCampaignId = baselineLoan.campaignId || '';
 
-    await db.delete(callbacks).where(eq(callbacks.loanId, testLoanId));
     await db.delete(scheduledJobs).where(eq(scheduledJobs.loanId, testLoanId));
+    await db.delete(callbacks).where(eq(callbacks.loanId, testLoanId));
 
     const phone = await db.query.phoneNumbers.findFirst({
       where: (p, { eq }) => eq(p.loanId, testLoanId)
@@ -65,6 +66,7 @@ describe('Phase 4: End-to-End QA Simulation, Reliability & Local API Safety', ()
     }
     const validCbIds = createdCallbackIds.filter(Boolean);
     if (validCbIds.length > 0) {
+      await db.delete(scheduledJobs).where(inArray(scheduledJobs.callbackId, validCbIds));
       await db.delete(callbacks).where(inArray(callbacks.id, validCbIds));
     }
   });
@@ -119,8 +121,8 @@ describe('Phase 4: End-to-End QA Simulation, Reliability & Local API Safety', ()
         expect(data.callback.sourceType).toBe('OPERATOR_FOLLOWUP');
         expect(data.callback.sourceCallAttemptId).toBeNull();
       } finally {
-        await db.delete(callbacks).where(eq(callbacks.loanId, testLoanId));
         await db.delete(scheduledJobs).where(eq(scheduledJobs.loanId, testLoanId));
+        await db.delete(callbacks).where(eq(callbacks.loanId, testLoanId));
       }
     });
   });
@@ -259,16 +261,16 @@ describe('Phase 4: End-to-End QA Simulation, Reliability & Local API Safety', ()
       if (callbackId) createdCallbackIds.push(callbackId);
     });
 
-    it('3.2: Rejects public tunnel access to console endpoints with 403 FORBIDDEN_PUBLIC_TUNNEL_ACCESS', async () => {
+    it('3.2: Allows owner-requested public PoC access to console endpoints with HTTP 200', async () => {
       const res = await app.request('/api/v1/campaigns', {
         headers: {
           'ngrok-trace-id': 'simulated-trace-123'
         }
       });
 
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(200);
       const body = await res.json() as any;
-      expect(body.error).toBe('FORBIDDEN_PUBLIC_TUNNEL_ACCESS');
+      expect(body.error).toBeUndefined();
     });
 
     it('3.3: Confirms operator login endpoint reports retired status', async () => {

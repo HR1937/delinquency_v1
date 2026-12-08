@@ -1,42 +1,46 @@
-import { describe, it, expect } from 'bun:test';
+import { installEscalationFixtures } from '../escalation-fixtures';
+import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
 import { EscalationContactService } from '../../src/domain/escalation/EscalationContactService';
 import { app } from '../../src/index';
 
 describe('EscalationContactService & Operator Dynamic Phone-Exclusion Safeguard', () => {
+  let restoreContacts:()=>Promise<void>;
+  beforeAll(async()=>{restoreContacts=await installEscalationFixtures();});
+  afterAll(async()=>{await restoreContacts?.();});
   it('lists configured escalation contacts', async () => {
     const contacts = await EscalationContactService.listContacts(false);
     expect(contacts.length).toBeGreaterThanOrEqual(3);
     const c1 = contacts.find(c => c.contactKey === 'AGENT_A');
     const c2 = contacts.find(c => c.contactKey === 'AGENT_B');
-    const c3 = contacts.find(c => c.phoneE164 === '+919909662663');
+    const c3 = contacts.find(c => c.phoneE164 === '+15555550103');
 
     expect(c1).toBeDefined();
     expect(c1?.displayName).toBe('Escalation Contact 1');
-    expect(c1?.phoneMasked).toContain('4331');
+    expect(c1?.phoneMasked).toContain('0101');
 
     expect(c2).toBeDefined();
     expect(c2?.displayName).toBe('Escalation Contact 2');
-    expect(c2?.phoneMasked).toContain('1726');
+    expect(c2?.phoneMasked).toContain('0102');
 
     expect(c3).toBeDefined();
     expect(c3?.displayName).toBe('Escalation Contact 3');
-    expect(c3?.phoneMasked).toContain('2663');
+    expect(c3?.phoneMasked).toContain('0103');
   });
 
   it('dynamic recipient selection excludes contact matching borrower phone', async () => {
-    // Current borrower phone matches Contact 1 (+919328234331)
-    const routing1 = await EscalationContactService.resolveRecipientForBorrower('+919328234331');
+    // Current borrower phone matches Contact 1 (+15555550101)
+    const routing1 = await EscalationContactService.resolveRecipientForBorrower('+15555550101');
     expect(routing1.assigned).toBe(true);
     expect(routing1.recipient).toBeDefined();
-    expect(routing1.recipient?.phoneE164).not.toBe('+919328234331');
+    expect(routing1.recipient?.phoneE164).not.toBe('+15555550101');
     expect(routing1.excludedPhoneMatched).toBe(true);
     expect(routing1.routingReason).toContain('ASSIGNED_ALTERNATE');
 
-    // Current borrower phone matches Contact 2 (+916353191726)
-    const routing2 = await EscalationContactService.resolveRecipientForBorrower('+916353191726');
+    // Current borrower phone matches Contact 2 (+15555550102)
+    const routing2 = await EscalationContactService.resolveRecipientForBorrower('+15555550102');
     expect(routing2.assigned).toBe(true);
     expect(routing2.recipient).toBeDefined();
-    expect(routing2.recipient?.phoneE164).not.toBe('+916353191726');
+    expect(routing2.recipient?.phoneE164).not.toBe('+15555550102');
 
     // Unrelated borrower phone assigns first available contact
     const routing3 = await EscalationContactService.resolveRecipientForBorrower('+15551234567');

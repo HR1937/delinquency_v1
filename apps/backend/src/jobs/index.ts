@@ -1,3 +1,4 @@
+import {refreshServicingDates} from '../domain/accounts/ServicingClockService';
 import { db } from '../db/client';
 import { callbacks, ptpCommitments, scheduledJobs } from '../db/schema';
 import { eq, and, lt, lte, isNotNull } from 'drizzle-orm';
@@ -20,15 +21,13 @@ function startCallbackPoller() {
         // Check if job already exists
         const existingJob = await db.query.scheduledJobs.findFirst({
           where: (sj, { eq, and }) => and(
-            eq(sj.loanId, cb.loanId),
-            eq(sj.jobType, 'BORROWER_CALLBACK'),
-            eq(sj.dueAtUtc, cb.callbackScheduledDatetime)
+            eq(sj.callbackId, cb.id)
           )
         });
 
         if (!existingJob) {
           await db.insert(scheduledJobs).values({
-            jobType: 'BORROWER_CALLBACK',
+            jobType: 'BORROWER_CALLBACK', callbackId: cb.id,
             status: 'scheduled',
             loanId: cb.loanId,
             phoneNumberId: cb.phoneNumberId,
@@ -47,29 +46,7 @@ function startCallbackPoller() {
   }, 30 * 1000); // Check every 30s
 }
 
-function startPtpMonitor() {
-  setInterval(async () => {
-    try {
-      const today = new Date().toISOString().slice(0, 10);
-      
-      const overduePtps = await db.query.ptpCommitments.findMany({
-        where: (ptp, { and, eq, lt }) => and(
-          eq(ptp.status, 'pending'),
-          lt(ptp.promisedDate, today)
-        )
-      });
-      
-      for (const ptp of overduePtps) {
-        await db.update(ptpCommitments)
-          .set({ status: 'missed' })
-          .where(eq(ptpCommitments.id, ptp.id));
-        console.log(`[PTPMonitor] Marked PTP ${ptp.id} as missed (was due ${ptp.promisedDate})`);
-      }
-    } catch (err) {
-      console.error('[PTPMonitor] Error:', err);
-    }
-  }, 60 * 60 * 1000); // every hour
-}
+function startPtpMonitor(){const refresh=()=>void refreshServicingDates(true).catch(err=>console.error('[ServicingClock]',err));refresh();setInterval(refresh,15000);}
 
 export function startJobs() {
   if (

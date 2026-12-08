@@ -1,8 +1,12 @@
 import { BlockReasonEnum, type BlockReason } from '@delinquency/contracts';
 
 export interface PreDialContext {
+  isBrowserTest?: boolean;
+  isOwnerAuthorizedTelephoneTest?: boolean;
+  channel?: 'browser' | 'telephone';
   loan: {
     id: string;
+    recordPurpose?: string;
     dpd: number;
     isBankrupt: boolean;
     isLitigation: boolean;
@@ -11,6 +15,8 @@ export interface PreDialContext {
     hasActiveDispute: boolean;
     contactAttemptCount: number;
     priorityScore: number | string | null;
+    isScra?: boolean;
+    hasLegalTrigger?: boolean;
   };
   phone: {
     id: string;
@@ -21,6 +27,7 @@ export interface PreDialContext {
     timezoneIana: string | null;
     isHygieneVerified: boolean | null;
     isVerified?: boolean | null;
+    isActive?: boolean;
     preferredContactWindowStart: string | null;
     preferredContactWindowEnd: string | null;
   };
@@ -39,6 +46,10 @@ export interface PreDialContext {
     id: string;
     timeStart: string | null;
     timeEnd: string | null;
+    restrictionStart?: Date | null;
+    restrictionEnd?: Date | null;
+    timezoneIana?: string | null;
+    dayOfWeek?: unknown;
   }>;
   pendingCallbacks: Array<{
     id: string;
@@ -66,6 +77,7 @@ export interface CheckResult {
 }
 
 export function checkC1CampaignScope(ctx: PreDialContext): CheckResult {
+  if ((ctx.isBrowserTest || ctx.loan.recordPurpose === 'browser_test') && ctx.channel !== 'browser' && !ctx.isOwnerAuthorizedTelephoneTest) return {check:'C1_CAMPAIGN_SCOPE',passed:false,blockReason:BlockReasonEnum.BLOCKED_OTHER,reason:'Browser-test accounts cannot enter telephone dispatch.'};
   const inScope = ctx.loan.dpd >= ctx.campaign.dpdMin && ctx.loan.dpd <= ctx.campaign.dpdMax;
   return {
     check: 'C1_CAMPAIGN_SCOPE',
@@ -76,6 +88,10 @@ export function checkC1CampaignScope(ctx: PreDialContext): CheckResult {
 }
 
 export function checkC2aHardExclusions(ctx: PreDialContext): CheckResult {
+  if (ctx.loan.hasLegalTrigger || ctx.loan.isScra) {
+    return { check: 'C2a_HARD_EXCLUSION', passed: false, blockReason: BlockReasonEnum.BLOCKED_OTHER,
+      reason: ctx.loan.hasLegalTrigger ? 'Legal trigger requires human compliance handling' : 'Servicemember protection requires specialist handling' };
+  }
   if (ctx.loan.isBankrupt) {
     return { check: 'C2a_HARD_EXCLUSION', passed: false, blockReason: BlockReasonEnum.BLOCKED_BANKRUPTCY, reason: 'Active bankruptcy on record' };
   }
@@ -113,13 +129,25 @@ export function checkC3Dnc(ctx: PreDialContext): CheckResult {
 }
 
 export function checkC4PhoneHygiene(ctx: PreDialContext): CheckResult {
-  if (ctx.phone.isHygieneVerified || ctx.phone.isVerified) {
+  if (ctx.phone.isActive === false || !/^\+[1-9]\d{7,14}$/.test(ctx.phone.phoneE164)) {
+    return { check: 'C4_PHONE_HYGIENE', passed: false, blockReason: BlockReasonEnum.BLOCKED_PHONE_HYGIENE, reason: 'An active, valid E.164 contact number is required' };
+  }
+  if (ctx.channel === 'browser') {
+    if(ctx.isBrowserTest)return {check:'C4_PHONE_HYGIENE',passed:true,reason:'Browser-test audio uses this device microphone. Contact ownership and carrier verification are not prerequisites and are not granted.'};
+    return { check: 'C4_PHONE_HYGIENE', passed: ctx.phone.isVerified === true,
+      blockReason: ctx.phone.isVerified === true ? undefined : BlockReasonEnum.BLOCKED_PHONE_HYGIENE,
+      reason: ctx.phone.isVerified === true ? 'Internally verified contact; carrier checks do not apply to browser audio' : 'A team member must verify this contact explicitly' };
+  }
+  if(ctx.channel==='telephone'&&ctx.isOwnerAuthorizedTelephoneTest)return {check:'C4_PHONE_HYGIENE',passed:true,reason:'Owner-authorized team telephone destination; provider recipient approval is checked at dispatch. This does not assert production carrier hygiene.'};
+  if (ctx.phone.isHygieneVerified && ctx.phone.lineType !== 'unknown') {
     return { check: 'C4_PHONE_HYGIENE', passed: true };
   }
   return { check: 'C4_PHONE_HYGIENE', passed: false, blockReason: BlockReasonEnum.BLOCKED_PHONE_HYGIENE, reason: 'Phone hygiene unverified or invalid number' };
 }
 
 export function checkC5TcpaConsent(ctx: PreDialContext): CheckResult {
+  if(ctx.channel==='telephone'&&ctx.isOwnerAuthorizedTelephoneTest)return {check:'C5_TCPA_CONSENT',passed:true,reason:'Explicit authorization for this scoped team telephone call; stored borrower consent remains unchanged.'};
+  if (ctx.channel === 'browser') return { check: 'C5_TCPA_CONSENT', passed: true, reason: 'Browser microphone audio places no telephone call; telephone consent remains unchanged' };
   if (ctx.phone.lineType === 'mobile' && ctx.phone.tcpaConsent !== true) {
     return { check: 'C5_TCPA_CONSENT', passed: false, blockReason: BlockReasonEnum.BLOCKED_NO_CONSENT, reason: 'Mobile autodial requires documented express TCPA consent' };
   }
@@ -154,6 +182,7 @@ export const CONFIGURED_CALLING_HOURS = {
 };
 
 export function checkC7CallingWindow(ctx: PreDialContext, now: Date = new Date()): CheckResult {
+  if(ctx.channel==='browser'&&ctx.isBrowserTest)return {check:'C7_CALLING_WINDOW',passed:true,reason:'Voluntary browser-only practice does not dial a borrower. Outbound calling hours do not apply; telephone dispatch remains prohibited.'};
   let localHour = ctx.simulatedLocalHour;
   if (localHour === undefined && ctx.phone.timezoneIana) {
     try {
@@ -164,11 +193,12 @@ export function checkC7CallingWindow(ctx: PreDialContext, now: Date = new Date()
       });
       localHour = parseInt(formatter.format(now), 10);
     } catch {
-      localHour = 12;
+      return { check: 'C7_CALLING_WINDOW', passed: false, blockReason: BlockReasonEnum.BLOCKED_TIMEZONE_UNVERIFIED, reason: 'Cannot evaluate calling window without a valid borrower timezone' };
     }
   }
 
-  const hour = localHour ?? 12;
+  if (localHour === undefined) return { check: 'C7_CALLING_WINDOW', passed: false, blockReason: BlockReasonEnum.BLOCKED_TIMEZONE_MISSING, reason: 'Borrower timezone is required' };
+  const hour = localHour % 24;
   // Legal window 8am to 9pm (8 <= hour < 21)
   if (hour < CONFIGURED_CALLING_HOURS.startHour || hour >= CONFIGURED_CALLING_HOURS.endHour) {
     return {
@@ -185,6 +215,7 @@ export function checkC8Pcw(ctx: PreDialContext, now: Date = new Date()): CheckRe
   if (!ctx.phone.preferredContactWindowStart || !ctx.phone.preferredContactWindowEnd) {
     return { check: 'C8_PREFERRED_CONTACT_WINDOW', passed: true };
   }
+  if (!ctx.phone.timezoneIana) return {check:'C8_PREFERRED_CONTACT_WINDOW',passed:false,blockReason:BlockReasonEnum.BLOCKED_TIMEZONE_MISSING,reason:'Borrower timezone is required to evaluate preferred hours'};
   // If PCW is provided, evaluate constraint
   let localTimeStr = '14:00:00';
   if (ctx.phone.timezoneIana) {
@@ -196,13 +227,16 @@ export function checkC8Pcw(ctx: PreDialContext, now: Date = new Date()): CheckRe
         second: '2-digit',
         hour12: false
       });
-      localTimeStr = formatter.format(now);
-    } catch {}
+      localTimeStr = formatter.format(now).replace(/^24:/, '00:');
+    } catch { return { check: 'C8_PREFERRED_CONTACT_WINDOW', passed: false, blockReason: BlockReasonEnum.BLOCKED_TIMEZONE_UNVERIFIED, reason: 'Cannot evaluate preferred hours without a valid borrower timezone' }; }
   }
 
   const start = ctx.phone.preferredContactWindowStart;
   const end = ctx.phone.preferredContactWindowEnd;
-  if (localTimeStr < start || localTimeStr > end) {
+  const normalizedStart = start.length === 5 ? `${start}:00` : start;
+  const normalizedEnd = end.length === 5 ? `${end}:00` : end;
+  const inWindow = normalizedStart <= normalizedEnd ? localTimeStr >= normalizedStart && localTimeStr < normalizedEnd : localTimeStr >= normalizedStart || localTimeStr < normalizedEnd;
+  if (!inWindow) {
     return {
       check: 'C8_PREFERRED_CONTACT_WINDOW',
       passed: false,
@@ -213,8 +247,31 @@ export function checkC8Pcw(ctx: PreDialContext, now: Date = new Date()): CheckRe
   return { check: 'C8_PREFERRED_CONTACT_WINDOW', passed: true };
 }
 
-export function checkC9V1Restrictions(ctx: PreDialContext): CheckResult {
-  if (ctx.activeV1Restrictions && ctx.activeV1Restrictions.length > 0) {
+export function checkC9V1Restrictions(ctx: PreDialContext, now: Date = new Date()): CheckResult {
+  const active = ctx.activeV1Restrictions.filter(r => {
+    if (r.restrictionStart && new Date(r.restrictionStart) > now) return false;
+    if (r.restrictionEnd && new Date(r.restrictionEnd) <= now) return false;
+    if (!r.timeStart && !r.timeEnd && (!Array.isArray(r.dayOfWeek) || !r.dayOfWeek.length)) return true;
+    try {
+      const zone = r.timezoneIana || ctx.phone.timezoneIana;
+      if (!zone) return true;
+      let weekday = new Intl.DateTimeFormat('en-US',{timeZone:zone,weekday:'short'}).format(now).toLowerCase();
+      const days = ['sun','mon','tue','wed','thu','fri','sat'];
+      const time = new Intl.DateTimeFormat('en-GB',{timeZone:zone,hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(now);
+      // Overnight restrictions belong to the weekday on which the prohibited interval began.
+      if(r.timeStart&&r.timeEnd&&r.timeStart>r.timeEnd&&time<r.timeEnd)weekday=days[(days.indexOf(weekday)+6)%7];
+      if (Array.isArray(r.dayOfWeek) && r.dayOfWeek.length) {
+        const known = r.dayOfWeek.map(d => typeof d === 'number' ? days[d] : String(d).slice(0,3).toLowerCase());
+        if (known.some(d => !days.includes(d))) return true; // Unknown restriction encoding fails closed.
+        if (!known.includes(weekday)) return false;
+      }
+      if (!r.timeStart || !r.timeEnd) return true;
+      const start = r.timeStart.length === 5 ? `${r.timeStart}:00` : r.timeStart;
+      const end = r.timeEnd.length === 5 ? `${r.timeEnd}:00` : r.timeEnd;
+      return start <= end ? time >= start && time < end : time >= start || time < end;
+    } catch { return true; }
+  });
+  if (active.length > 0) {
     return {
       check: 'C9_V1_RESTRICTION',
       passed: false,
@@ -276,6 +333,11 @@ export function evaluateCooldown(
 }
 
 export function checkC10CooldownAndCaps(ctx: PreDialContext, now: Date = new Date()): CheckResult {
+  const validAttempts = ctx.recentCallAttempts.filter(a => !a.isTechnicalFailure && new Date(a.initiatedAt) <= now);
+  const daily = validAttempts.filter(a => now.getTime() - new Date(a.initiatedAt).getTime() < 86400000).length;
+  const weekly = validAttempts.filter(a => now.getTime() - new Date(a.initiatedAt).getTime() < 7 * 86400000).length;
+  if (daily >= ctx.campaign.dailyCap) return { check: 'C10_COOLDOWN_CAPS', passed: false, blockReason: BlockReasonEnum.BLOCKED_DAILY_CAP, reason: `${daily} attempts in the last 24 hours; limit ${ctx.campaign.dailyCap}` };
+  if (weekly >= ctx.campaign.weeklyCap) return { check: 'C10_COOLDOWN_CAPS', passed: false, blockReason: BlockReasonEnum.BLOCKED_WEEKLY_CAP, reason: `${weekly} attempts in the last 7 days; limit ${ctx.campaign.weeklyCap}` };
   if (ctx.loan.contactAttemptCount >= ctx.campaign.maxAttempts) {
     return {
       check: 'C10_COOLDOWN_CAPS',

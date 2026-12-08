@@ -343,7 +343,7 @@ describe('Part 4: Comprehensive End-to-End Workflow Verification', () => {
       where: (o, { eq }) => eq(o.callAttemptId, callAttemptId)
     });
     expect(outboxRows.length).toBe(1);
-    expect(outboxRows[0].deliveryStatus).toBe('delivered_local');
+    expect(outboxRows[0].deliveryStatus).toBe('saved_locally');
     const payload = outboxRows[0].payload as any;
     expect(payload.disposition).toBe(DispositionEnum.RPC_PAYMENT_PROMISED);
     expect(payload.ptpAmount).toBe(750);

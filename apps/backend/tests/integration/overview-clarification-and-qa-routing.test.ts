@@ -1,3 +1,4 @@
+import { installEscalationFixtures } from '../escalation-fixtures';
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
 import { app } from '../../src/index';
 import { db } from '../../src/db/client';
@@ -12,11 +13,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 describe('Overview Tab Clarification & QA Escalation Routing Suite', () => {
+  let restoreContacts:()=>Promise<void>;
   beforeAll(async () => {
+    restoreContacts=await installEscalationFixtures();
     assertDisposableTestDatabase();
   });
 
   afterAll(async () => {
+    await restoreContacts?.();
     // Reset active QA borrower role to default AGENT_A
     await QaEscalationService.setActiveBorrowerRole('AGENT_A', 'test-teardown');
   });
@@ -51,9 +55,9 @@ describe('Overview Tab Clarification & QA Escalation Routing Suite', () => {
       const agentB = recipients.find(r => r.agentKey === 'AGENT_B');
 
       expect(agentA).toBeDefined();
-      expect(agentA?.phoneMasked).toBe('+91 (***) ***-4331');
+      expect(agentA?.phoneMasked).toBe('+1 (***) ***-0101');
       expect(agentB).toBeDefined();
-      expect(agentB?.phoneMasked).toBe('+91 (***) ***-1726');
+      expect(agentB?.phoneMasked).toBe('+1 (***) ***-0102');
     });
 
     it('2.2: Alternate-person rule assigns Agent B when Agent A is acting as borrower', async () => {
@@ -63,7 +67,7 @@ describe('Overview Tab Clarification & QA Escalation Routing Suite', () => {
       expect(routing.actingBorrowerRole).toBe('AGENT_A');
       expect(routing.designatedRecipient).toBeDefined();
       expect(routing.designatedRecipient?.agentKey).toBe('AGENT_B');
-      expect(routing.designatedRecipient?.phoneMasked).toBe('+91 (***) ***-1726');
+      expect(routing.designatedRecipient?.phoneMasked).toBe('+1 (***) ***-0102');
       expect(routing.ruleDescription).toContain('cannot receive their own escalation');
     });
 
@@ -82,7 +86,7 @@ describe('Overview Tab Clarification & QA Escalation Routing Suite', () => {
       expect(data.success).toBe(true);
       expect(data.actingBorrowerRole).toBe('AGENT_B');
       expect(data.designatedRecipient?.agentKey).toBe('AGENT_A');
-      expect(data.designatedRecipient?.phoneMasked).toBe('+91 (***) ***-4331');
+      expect(data.designatedRecipient?.phoneMasked).toBe('+1 (***) ***-0101');
 
       // Reset back to AGENT_A
       await QaEscalationService.setActiveBorrowerRole('AGENT_A', 'test');

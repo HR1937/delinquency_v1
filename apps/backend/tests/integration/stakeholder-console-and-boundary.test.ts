@@ -59,40 +59,40 @@ describe('Stakeholder Console & Network Boundary Security Suite', () => {
 
   // ─── 2. NETWORK BOUNDARY ENFORCEMENT (PUBLIC TUNNEL ISOLATION) ─────────────
   describe('2. Network Boundary Enforcement (Public Tunnel vs Local Loopback)', () => {
-    it('2.1: Blocks public tunnel request with ngrok-trace-id from console routes with HTTP 403', async () => {
+    it('2.1: Allows public PoC tunnel request with ngrok-trace-id from console routes with HTTP 200', async () => {
       const res = await app.request('/api/v1/accounts', {
         headers: { 'ngrok-trace-id': 'simulated-ngrok-header-12345' }
       });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(200);
       const data = await res.json() as any;
-      expect(data.error).toBe('FORBIDDEN_PUBLIC_TUNNEL_ACCESS');
+      expect(data.error).toBeUndefined();
     });
 
-    it('2.2: Blocks public tunnel request with external x-forwarded-host from console routes with HTTP 403', async () => {
+    it('2.2: Allows public PoC tunnel request with external x-forwarded-host from console routes with HTTP 200', async () => {
       const res = await app.request('/api/v1/dashboard/summary', {
         headers: { 'x-forwarded-host': 'my-poc.ngrok-free.app' }
       });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(200);
       const data = await res.json() as any;
-      expect(data.error).toBe('FORBIDDEN_PUBLIC_TUNNEL_ACCESS');
+      expect(data.error).toBeUndefined();
     });
 
-    it('2.3: Blocks public tunnel request with non-loopback Host header from console routes with HTTP 403', async () => {
+    it('2.3: Allows public PoC tunnel request with non-loopback Host header from console routes with HTTP 200', async () => {
       const res = await app.request('/api/v1/campaigns', {
         headers: { 'Host': 'poc-tunnel.loca.lt' }
       });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(200);
       const data = await res.json() as any;
-      expect(data.error).toBe('FORBIDDEN_PUBLIC_TUNNEL_ACCESS');
+      expect(data.error).toBeUndefined();
     });
 
-    it('2.4: Blocks simulated public tunnel header on audit timeline endpoint with HTTP 403', async () => {
+    it('2.4: Allows public PoC simulated tunnel header on audit timeline endpoint with HTTP 200', async () => {
       const res = await app.request('/api/v1/audit/timeline', {
         headers: { 'x-simulate-public-tunnel': 'true' }
       });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(200);
       const data = await res.json() as any;
-      expect(data.error).toBe('FORBIDDEN_PUBLIC_TUNNEL_ACCESS');
+      expect(data.error).toBeUndefined();
     });
 
     it('2.5: Allows authenticated Vapi tool requests through public tunnel with x-vapi-secret', async () => {
