@@ -52,3 +52,5 @@ The suite is not fully green: the 7 December full run was317 passing/38 failing,
 Transfer root `.env` privately. Root `.env.test` is optional and laptop-specific; preferably create it from the tracked placeholder template. Install ngrok/Bun/PostgreSQL as needed on each laptop; do not copy node_modules, dist, logs, .cache, access tokens or database dumps into Git. No live environment files are committed.
 
 Current evidence and remaining work: [project progress](docs/RESUMPTION_PROGRESS_2026-11-26.md), [external dependencies](docs/REMAINING_EXTERNAL_DEPENDENCIES.md), and [original specification](docs/original-spec.pdf). Earlier checkpoint/handoff files are historical; later progress entries supersede them.
+
+PoC-specific assumptions and implemented/deferred transfer decisions: [Assumptions and decisions](docs/ASSUMPTIONS_AND_DECISIONS.md).

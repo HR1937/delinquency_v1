@@ -5,7 +5,7 @@ export function outcomeLabel(value:string|null|undefined){
   if(!value)return 'Outcome not recorded';
   return ({NO_RPC_VERIFICATION_FAILURE:'Identity not confirmed',NO_RPC_NO_ANSWER:'No answer',NO_RPC_WRONG_NUMBER:'Wrong person or number',NO_RPC_THIRD_PARTY:'Third party answered',NO_RPC_DNC_REQUESTED:'Do not contact requested',NO_RPC_VOICEMAIL:'Voicemail',RPC_NO_RESOLUTION:'Verified contact — no resolution',RPC_PAYMENT_PROMISED:'Payment promised',RPC_PAYMENT_MADE_DURING_CALL:'Payment reported',RPC_CALLBACK_REQUESTED:'Callback requested',RPC_HARDSHIP_REFERRED:'Hardship review requested',RPC_DISPUTE:'Dispute recorded',RPC_REFUSED:'Declined to continue',TECH_FAILURE:'Technical failure'} as Record<string,string>)[value]||value.replace(/_/g,' ').toLowerCase();
 }
-export const activeVoicePhases = ['authorizing', 'requesting_microphone', 'connecting', 'connected', 'ending'];
+export const activeVoicePhases = ['connecting_human','human_connected','authorizing', 'requesting_microphone', 'connecting', 'connected', 'ending'];
 export function voiceError(error: any): string {
   const extract=(value:any,depth=0):string=>{
     if(depth>6||value==null)return '';

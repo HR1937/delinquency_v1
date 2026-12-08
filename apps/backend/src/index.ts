@@ -3172,8 +3172,8 @@ app.get('/api/v1/conversations', requireOperatorAuth, async (c) => {
     limit
   });
 
-  const [relatedLoans,relatedBorrowers,relatedPhones,relatedCampaigns]=await Promise.all([
-    db.query.loans.findMany(),db.query.borrowers.findMany(),db.query.phoneNumbers.findMany(),db.query.campaigns.findMany(),
+  const [relatedLoans,relatedBorrowers,relatedPhones,relatedCampaigns,handoffs]=await Promise.all([
+    db.query.loans.findMany(),db.query.borrowers.findMany(),db.query.phoneNumbers.findMany(),db.query.campaigns.findMany(),db.query.humanHandoffs.findMany(),
   ]);
   const enriched = await Promise.all(sessions.map(async (s) => {
     const loan = relatedLoans.find(l=>l.id===s.loanId)||null;
@@ -3183,6 +3183,9 @@ app.get('/api/v1/conversations', requireOperatorAuth, async (c) => {
 
     return {
       ...s,
+      aiSessionStatus:s.sessionStatus,
+      humanHandoffStatus:handoffs.find(h=>h.conversationSessionId===s.id)?.status||null,
+      sessionStatus:handoffs.some(h=>h.conversationSessionId===s.id&&['reserved','retry_pending','ringing','accepted','connecting','connected'].includes(h.status))?(handoffs.find(h=>h.conversationSessionId===s.id)?.status==='connected'?'human_connected':'human_connecting'):s.sessionStatus,
       loanNumber: loan?.loanNumber || '—',
       borrowerName: borrower ? `${borrower.firstName} ${borrower.lastName}` : (s.participantContext as any)?.label || 'Not recorded',
       campaignName: camp?.name || (s.sourceProvenance==='internal_team_test'?'Internal participant test':'Not recorded'),

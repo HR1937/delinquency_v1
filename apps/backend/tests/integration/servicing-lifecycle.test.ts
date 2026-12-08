@@ -12,7 +12,7 @@ import {localDate} from '../../src/domain/accounts/ServicingClock';
 import {refreshServicingDates} from '../../src/domain/accounts/ServicingClockService';
 import {authorizedTelephoneContact} from '../../src/domain/accounts/AuthorizedTelephone';
 import twilio from 'twilio';
-let loan:any,phone:any,person:any,camp:any,recipient:any,settings:any,old:any;
+let loan:any,phone:any,person:any,camp:any,recipient:any,settings:any,old:any,slotStaff:any;
 const request=(path:string,method='GET',body?:any)=>app.request(new Request(`http://localhost/api/v1${path}`,{method,headers:{'Content-Type':'application/json','x-vapi-secret':config.VAPI_WEBHOOK_SECRET},body:body===undefined?undefined:JSON.stringify(body)}));
 const makeSession=async(context:any={browserNameVerified:true,recordingConsent:true})=>(await db.insert(conversationSessions).values({sessionId:`BROWSER-LIFECYCLE-${crypto.randomUUID()}`,loanId:loan.id,borrowerId:person.id,phoneNumberId:phone.id,campaignId:camp.id,sourceProvenance:'browser_account_test',participantContext:context}).returning())[0];
 const tool=async(s:any,name:string,body:any={})=>(await request(`/tools/${name}`,'POST',{callAttemptId:s.sessionId,...body})).json();
@@ -31,7 +31,8 @@ afterAll(async()=>{
  config.BROWSER_TEST_PARTICIPANT_IDS=old.ids;config.BROWSER_TEST_PARTICIPATION_CONFIRMED_AT=old.at;config.AUTHORIZED_TELEPHONE_PARTICIPANT_IDS=old.tel;
  if(old.sms===undefined)delete process.env.TWILIO_SMS_MODE;else process.env.TWILIO_SMS_MODE=old.sms;
  if(settings)await db.update(operationalSettings).set({voiceMode:settings.voiceMode,smsEnabled:settings.smsEnabled}).where(eq(operationalSettings.id,'default'));
- if(loan){await db.execute(sql`DELETE FROM payment_links WHERE loan_id=${loan.id}`);for(const table of [stateChangeLog,smsMessages,scheduledJobs,callbacks,ptpCommitments,humanEscalations,complianceEvents,dncRecords,v1Restrictions,servicingOutbox,conversationSessions,phoneNumbers,borrowers] as const)await db.delete(table).where(eq((table as any).loanId,loan.id));await db.delete(loans).where(eq(loans.id,loan.id));}
+ if(loan){await db.execute(sql`DELETE FROM specialist_bookings WHERE conversation_session_id IN (SELECT id FROM conversation_sessions WHERE loan_id=${loan.id})`);await db.execute(sql`DELETE FROM payment_links WHERE loan_id=${loan.id}`);for(const table of [stateChangeLog,smsMessages,scheduledJobs,callbacks,ptpCommitments,humanEscalations,complianceEvents,dncRecords,v1Restrictions,servicingOutbox,conversationSessions,phoneNumbers,borrowers] as const)await db.delete(table).where(eq((table as any).loanId,loan.id));await db.delete(loans).where(eq(loans.id,loan.id));}
+ if(slotStaff)await db.delete(qaEscalationRecipients).where(eq(qaEscalationRecipients.id,slotStaff.id));
  if(camp)await db.delete(campaigns).where(eq(campaigns.id,camp.id));if(recipient)await db.delete(qaEscalationRecipients).where(eq(qaEscalationRecipients.id,recipient.id));
 });
 test('payment SMS requires its own permission, verified session and enabled messaging',async()=>{
@@ -130,4 +131,16 @@ test('disabled SMS reports the actual switch while account context and availabil
 test('a callback outcome cannot be saved without an actual scheduled callback',async()=>{
  const s=await makeSession();const result=await tool(s,'log-disposition',{disposition:'RPC_CALLBACK_REQUESTED',structuredOutcome:{callbackScheduled:true}});
  expect(result.success).toBe(false);expect(result.error).toContain('No callback was saved');
+});
+
+test('tomorrow at 2pm is booked even when live browser transfer is unavailable, and retries do not duplicate it',async()=>{
+ [slotStaff]=await db.insert(qaEscalationRecipients).values({agentKey:crypto.randomUUID(),displayName:'Callback fixture specialist',phoneE164:'+12025550188',phoneMasked:'fixture',handoffEnabled:true,routingRank:0}).returning();
+ const session=await makeSession(),availability=await tool(session,'get-specialist-availability',{relativeDay:'tomorrow',localTime:'14:00'});
+ expect(availability.success).toBe(true);expect(availability.slots.length).toBeGreaterThan(0);const slot=availability.slots[0];
+ expect(slot.localDate).toBe(availability.clock.tomorrowDate);expect(slot.localTime).toBe('14:00');
+ const args={scheduledDatetime:slot.scheduledDatetime,timezone:slot.timezone,specialist:true,note:'Caller changed their mind after declining and requested tomorrow at 2pm.'};
+ const booked=await tool(session,'schedule-callback',args);expect(booked.success).toBe(true);
+ const again=await tool(session,'schedule-callback',args);expect(again.callbackId).toBe(booked.callbackId);
+ const stored=await db.query.callbacks.findMany({where:(c,{eq})=>eq(c.conversationSessionId,session.id)});expect(stored.length).toBe(1);expect(stored[0].assignedContactId).toBe(slotStaff.id);
+ expect((await tool(session,'log-disposition',{disposition:'RPC_CALLBACK_REQUESTED',structuredOutcome:{callbackScheduled:true}})).success).toBe(true);
 });

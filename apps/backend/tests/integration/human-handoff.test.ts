@@ -156,3 +156,16 @@ test('browser token is scoped to this session and grants incoming audio only',()
  const id=crypto.randomUUID(),token=browserVoiceToken(id),payload=JSON.parse(Buffer.from(token.split('.')[1],'base64url').toString());
  expect(payload.grants.identity).toBe(browserIdentity(id));expect(payload.grants.voice.incoming.allow).toBe(true);expect(payload.grants.voice.outgoing).toBeUndefined();expect(payload.exp-payload.iat).toBe(3600);
 });
+
+test('conversation history remains ongoing for the human leg after the AI transport ends',async()=>{
+ const s=await makeSession(),result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','UI journey fixture');let row=await getHandoff(result.id!);
+ await signed(row.id,'accept',{CallSid:row.human_call_sid,Digits:'1'});row=await getHandoff(row.id);
+ const event={FriendlyName:`servicing-${row.id}`,ConferenceSid:'CF'+'b'.repeat(32),StatusCallbackEvent:'participant-join'};
+ await signed(row.id,'conference-status',{...event,CallSid:row.human_call_sid});await signed(row.id,'conference-status',{...event,CallSid:row.borrower_call_sid});
+ await db.update(conversationSessions).set({sessionStatus:'completed',endedAt:new Date()}).where(eq(conversationSessions.id,s.id));
+ let rows=await (await app.request('http://localhost/api/v1/conversations?scope=browser_test')).json() as any[];
+ expect(rows.find(r=>r.id===s.id).sessionStatus).toBe('human_connected');expect(rows.find(r=>r.id===s.id).aiSessionStatus).toBe('completed');
+ const summary=await (await app.request('http://localhost/api/v1/operations/summary?scope=browser_test')).json() as any;expect(summary.activeConversations).toBeGreaterThanOrEqual(1);
+ await signed(row.id,'conference-status',{...event,StatusCallbackEvent:'conference-end',CallSid:row.borrower_call_sid});
+ rows=await (await app.request('http://localhost/api/v1/conversations?scope=browser_test')).json() as any[];expect(rows.find(r=>r.id===s.id).sessionStatus).toBe('completed');
+});

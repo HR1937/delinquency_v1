@@ -15,15 +15,17 @@ import { isReferenceAccount,isBrowserTestAccount,matchesAccountScope } from '../
 export const operationsRoutes = new Hono();
 operationsRoutes.use('*', requireOperatorAuth);
 operationsRoutes.get('/summary', async c => {
-  const [allAccounts, allContacts, camps, allMembers, allSessions, allCalls, allJobs, allEscalations, allOutbox, allDnc] = await Promise.all([
+  const [allAccounts, allContacts, camps, allMembers, allSessions, allCalls, allJobs, allEscalations, allOutbox, allDnc, allHandoffs] = await Promise.all([
     db.query.loans.findMany(), db.query.phoneNumbers.findMany(), db.query.campaigns.findMany(), db.query.campaignMembers.findMany(),
-    db.query.conversationSessions.findMany(), db.query.callAttempts.findMany(), db.query.scheduledJobs.findMany(), db.query.humanEscalations.findMany(), db.query.servicingOutbox.findMany(), db.query.dncRecords.findMany(),
+    db.query.conversationSessions.findMany(), db.query.callAttempts.findMany(), db.query.scheduledJobs.findMany(), db.query.humanEscalations.findMany(), db.query.servicingOutbox.findMany(), db.query.dncRecords.findMany(), db.query.humanHandoffs.findMany(),
   ]);
   const accounts = allAccounts.filter(a => matchesAccountScope(a,c.req.query('scope')));
   const ids = new Set(accounts.map(a => a.id));
   const current = <T extends {loanId: string | null}>(rows: T[]) => rows.filter(r => r.loanId !== null && ids.has(r.loanId));
   const contacts = current(allContacts), members = current(allMembers), sessions = current(allSessions), calls = current(allCalls);
   const jobs = current(allJobs), escalations = current(allEscalations), outbox = current(allOutbox), dnc = current(allDnc);
+  const activeSessionIds=new Set(sessions.filter(s=>!s.endedAt&&['connecting','connected','in_progress'].includes(s.sessionStatus)).map(s=>s.id));
+  for(const h of allHandoffs)if(['reserved','retry_pending','ringing','accepted','connecting','connected'].includes(h.status)&&sessions.some(s=>s.id===h.conversationSessionId))activeSessionIds.add(h.conversationSessionId);
   const now = new Date();
   const operationalCampaigns = camps.filter(camp => camp.status !== 'archived' && (c.req.query('scope')==='browser_test'?camp.recordPurpose==='browser_test':camp.recordPurpose!=='browser_test'));
   const operationalCampaignIds = new Set(operationalCampaigns.map(camp => camp.id));
@@ -32,7 +34,7 @@ operationsRoutes.get('/summary', async c => {
     totalCampaigns:operationalCampaigns.length,
     activeCampaigns: operationalCampaigns.filter(p => ['active', 'ready', 'running'].includes(p.status)).length,
     waitingMembers: members.filter(m => m.status === 'active' && operationalCampaignIds.has(m.campaignId)).length,
-    activeConversations: sessions.filter(s => !s.endedAt && ['connecting','connected','in_progress'].includes(s.sessionStatus)).length,
+    activeConversations: activeSessionIds.size,
     completedConversations: sessions.filter(s => s.sessionStatus === 'completed').length,
     reached: calls.filter(s => s.isRightPartyContact === true).length,
     unsuccessfulAttempts: calls.filter(s => ['failed','no_answer','busy','tech_failure'].includes(s.callStatus)).length,

@@ -9,7 +9,7 @@ type Props = {
   borrower: string; loanNumber?: string; campaign?: string; contact?: string; timezone?: string;
   blockers: string[]; error: string; result?: any; onStart: () => void; onEnd: () => void; onMute: () => void;
 };
-const labels: Record<string, string> = { idle:'Not started', authorizing:'Checking contact and campaign', requesting_microphone:'Requesting microphone access', connecting:'Connecting', connected:'Connected', ending:'Ending conversation', disconnected:'Disconnected', failed:'Connection failed' };
+const labels: Record<string, string> = { connecting_human:'Connecting representative audio',human_connected:'Speaking with representative',idle:'Not started', authorizing:'Checking contact and campaign', requesting_microphone:'Requesting microphone access', connecting:'Connecting', connected:'Connected', ending:'Ending conversation', disconnected:'Disconnected', failed:'Connection failed' };
 export default function LiveConversation(p: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const latest = () => { const el = viewport.current; if (el) el.scrollTop = el.scrollHeight; };
