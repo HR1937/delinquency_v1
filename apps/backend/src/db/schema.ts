@@ -658,6 +658,7 @@ export const humanHandoffs = pgTable('human_handoffs', {
   updatedAt: timestamp('updated_at',{withTimezone:true}).notNull().defaultNow(),
   expiresAt: timestamp('expires_at',{withTimezone:true}).notNull().default(sql`now()+interval '3 minutes'`),
   failureReason: text('failure_reason'),
+  attemptedContactIds: jsonb('attempted_contact_ids').notNull().default([]),
 },table=>[index('handoff_contact_status_idx').on(table.contactId,table.status)]);
 
 export const specialistBookings = pgTable('specialist_bookings', {

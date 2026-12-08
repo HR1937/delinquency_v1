@@ -185,7 +185,7 @@ export async function browserToolBoundary(c: any, next: any) {
       return c.json({success:false,execution:'rejected',error:'BROWSER_IDENTITY_REQUIRED',message:'Ask for the full name and recording permission, then use verify_identity. Do not disclose account details.'});
     }
     if(tool==='prepare-closing'){
-      const transfer=await latestHandoff(session.id);if(transfer&&['reserved','ringing','accepted','connecting','connected','unconfirmed'].includes(transfer.status))return c.json({success:false,message:'A human connection is in progress. Do not close or claim it has connected; wait for confirmed status.'});
+      const transfer=await latestHandoff(session.id);if(transfer&&['reserved','retry_pending','ringing','accepted','connecting','connected','unconfirmed'].includes(transfer.status))return c.json({success:false,message:'A human connection is in progress. Do not close or claim it has connected; wait for confirmed status.'});
       if(!session.structuredDisposition)return c.json({success:false,message:'Save the actual disposition before closing.'});
       await db.update(conversationSessions).set({participantContext:{...identity,closingArmedAt:new Date().toISOString()}}).where(eq(conversationSessions.id,session.id));
       result={success:true,closingArmed:true,message:'Say one final wrap-up now, then remain silent. A new reply cancels the five-second silence closing.'};

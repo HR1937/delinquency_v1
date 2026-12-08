@@ -11,3 +11,5 @@
 Telephone and SMS connectivity are now verified for the expressly authorized team workflow. This does not authorize general borrower dispatch. A delivered link is not a received payment. Overdue promises wait for reconciliation rather than an invented payment result.
 
 Specialist callbacks reserve an available configured 15-minute staff slot and enter the human worklist as awaiting_staff. Staff must fulfill that appointment; these records do not automatically launch an AI collection call. Real calendar synchronization and automatic staff appointment fulfillment are not verified or claimed.
+
+Browser-to-phone audio now has an incoming browser-client implementation, but TWILIO_BROWSER_API_KEY and TWILIO_BROWSER_API_SECRET are not configured. It refuses to dial instead of moving the browser borrower to a phone or dialing a matching number twice. Credential creation remains unapproved after clarification requests. Real audio not verified. Staff schedules have been removed per owner direction: enabled staff are assumed available, priority order is editable, and confirmed busy/no-answer moves to the next person.

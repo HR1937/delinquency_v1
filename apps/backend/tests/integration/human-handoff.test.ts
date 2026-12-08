@@ -1,3 +1,4 @@
+import {browserVoiceToken,browserIdentity} from '../../src/domain/escalation/BrowserVoiceBridge';
 import {beforeAll,afterAll,test,expect} from 'bun:test';
 import twilio from 'twilio';
 import {db} from '../../src/db/client';
@@ -10,13 +11,14 @@ import {candidateStaff,staffAvailable,startHumanHandoff,humanProvider,conference
 import {TelephoneDestinationPolicy} from '../../src/providers/twilio/TelephoneDestinationPolicy';
 import {VapiClient} from '../../src/providers/vapi/VapiClient';
 import {updateCallback} from '../../src/domain/campaigns/CallbackLifecycle';
-let loan:any,borrower:any,phone:any,camp:any,staff:any,self:any,old:any;
+let loan:any,borrower:any,phone:any,camp:any,staff:any,self:any,old:any;const extraStaff:any[]=[];
 const created:any[]=[],updates:any[]=[],sessions:any[]=[];let client:any;
-const makeSession=async(transport='BROWSER_WEBRTC')=>{const [s]=await db.insert(conversationSessions).values({sessionId:`BROWSER-HANDOFF-${crypto.randomUUID()}`,loanId:loan.id,borrowerId:borrower.id,phoneNumberId:phone.id,campaignId:camp.id,sourceProvenance:'browser_account_test',transportType:transport,vapiCallId:transport==='PSTN'?'fixture-vapi-phone':null,participantContext:{browserNameVerified:true,recordingConsent:true}}).returning();sessions.push(s);return s;};
+const makeSession=async(transport='BROWSER_WEBRTC')=>{const [s]=await db.insert(conversationSessions).values({sessionId:`BROWSER-HANDOFF-${crypto.randomUUID()}`,loanId:loan.id,borrowerId:borrower.id,phoneNumberId:phone.id,campaignId:camp.id,sourceProvenance:'browser_account_test',transportType:transport,vapiCallId:transport==='PSTN'?'fixture-vapi-phone':null,participantContext:{browserNameVerified:true,recordingConsent:true,browserAudioReadyAt:new Date().toISOString()}}).returning();sessions.push(s);return s;};
 const signed=async(id:string,action:string,values:any,valid=true)=>{const params={AccountSid:config.TWILIO_ACCOUNT_SID,...values};const url=`${new URL(config.PUBLIC_BASE_URL).origin}/api/v1/webhooks/handoff/${id}/${action}`;const signature=twilio.getExpectedTwilioSignature(config.TWILIO_AUTH_TOKEN,url,params);return app.request(new Request(`http://localhost/api/v1/webhooks/handoff/${id}/${action}`,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','x-twilio-signature':valid?signature:'invalid'},body:new URLSearchParams(params).toString()}));};
 const finish=async(id:string)=>{await db.execute(sql`UPDATE human_handoffs SET status='completed' WHERE id=${id}`);};
 beforeAll(async()=>{
- assertDisposableTestDatabase();old={sid:config.TWILIO_ACCOUNT_SID,token:config.TWILIO_AUTH_TOKEN,number:config.TWILIO_VOICE_NUMBER,provider:humanProvider.client,check:TelephoneDestinationPolicy.check,getCall:VapiClient.getCall};
+ assertDisposableTestDatabase();old={browserKey:process.env.TWILIO_BROWSER_API_KEY,browserSecret:process.env.TWILIO_BROWSER_API_SECRET,sid:config.TWILIO_ACCOUNT_SID,token:config.TWILIO_AUTH_TOKEN,number:config.TWILIO_VOICE_NUMBER,provider:humanProvider.client,check:TelephoneDestinationPolicy.check,getCall:VapiClient.getCall};
+ process.env.TWILIO_BROWSER_API_KEY='SK'+'1'.repeat(32);process.env.TWILIO_BROWSER_API_SECRET='isolated-fixture-key-secret';
  config.TWILIO_ACCOUNT_SID='AC'+'1'.repeat(32);config.TWILIO_AUTH_TOKEN='isolated-handoff-signature';config.TWILIO_VOICE_NUMBER='+12025550101';
  const calls=Object.assign((sid:string)=>({fetch:async()=>({accountSid:config.TWILIO_ACCOUNT_SID,status:'in-progress'}),update:async(data:any)=>{updates.push({sid,data});return {sid};}}),{create:async(data:any)=>{created.push(data);return {sid:'CA'+String(created.length).padStart(32,'0')};}});client={calls};humanProvider.client=()=>client;
  TelephoneDestinationPolicy.check=async()=>({permitted:true,verificationRequired:true,accountType:'Trial',code:'FIXTURE_APPROVED',message:'Mocked provider check; no real call',checkedAt:new Date().toISOString()});
@@ -25,27 +27,29 @@ beforeAll(async()=>{
  [loan]=await db.insert(loans).values({loanNumber:`HANDOFF-${crypto.randomUUID()}`,recordPurpose:'browser_test',dpd:12,delinquencyBucket:'1-30',pastDueAmount:'50',totalToCure:'60'}).returning();
  [borrower]=await db.insert(borrowers).values({loanId:loan.id,firstName:'Isolated',lastName:'Caller'}).returning();
  [phone]=await db.insert(phoneNumbers).values({loanId:loan.id,borrowerId:borrower.id,phoneE164:'+12025550179',timezoneIana:'Asia/Kolkata',isActive:true,isPrimary:true}).returning();
- [self]=await db.insert(qaEscalationRecipients).values({agentKey:`SELF-${crypto.randomUUID()}`,displayName:'Self must be excluded',phoneE164:phone.phoneE164,phoneMasked:'****0179',handoffEnabled:true,routingRank:0,workingDays:[0,1,2,3,4,5,6],availableStart:'00:00',availableEnd:'23:59'}).returning();
+ [self]=await db.insert(qaEscalationRecipients).values({agentKey:`SELF-${crypto.randomUUID()}`,displayName:'Browser person with matching account number',phoneE164:phone.phoneE164,phoneMasked:'****0179',handoffEnabled:false,routingRank:0,workingDays:[0,1,2,3,4,5,6],availableStart:'00:00',availableEnd:'23:59'}).returning();
  [staff]=await db.insert(qaEscalationRecipients).values({agentKey:`STAFF-${crypto.randomUUID()}`,displayName:'Isolated Representative',phoneE164:'+12025550180',phoneMasked:'****0180',handoffEnabled:true,routingRank:1,workingDays:[0,1,2,3,4,5,6],availableStart:'00:00',availableEnd:'23:59'}).returning();
 });
 afterAll(async()=>{
- humanProvider.client=old.provider;TelephoneDestinationPolicy.check=old.check;VapiClient.getCall=old.getCall;config.TWILIO_ACCOUNT_SID=old.sid;config.TWILIO_AUTH_TOKEN=old.token;config.TWILIO_VOICE_NUMBER=old.number;
+ if(old.browserKey===undefined)delete process.env.TWILIO_BROWSER_API_KEY;else process.env.TWILIO_BROWSER_API_KEY=old.browserKey;if(old.browserSecret===undefined)delete process.env.TWILIO_BROWSER_API_SECRET;else process.env.TWILIO_BROWSER_API_SECRET=old.browserSecret;humanProvider.client=old.provider;TelephoneDestinationPolicy.check=old.check;VapiClient.getCall=old.getCall;config.TWILIO_ACCOUNT_SID=old.sid;config.TWILIO_AUTH_TOKEN=old.token;config.TWILIO_VOICE_NUMBER=old.number;
  for(const s of sessions){await db.execute(sql`DELETE FROM specialist_bookings WHERE conversation_session_id=${s.id}`);await db.execute(sql`DELETE FROM human_handoffs WHERE conversation_session_id=${s.id}`);}
  for(const table of [stateChangeLog,scheduledJobs,callbacks,humanEscalations,servicingOutbox,conversationSessions,phoneNumbers,borrowers] as const)await db.delete(table).where(eq((table as any).loanId,loan.id));
- await db.delete(loans).where(eq(loans.id,loan.id));await db.delete(campaigns).where(eq(campaigns.id,camp.id));for(const c of [staff,self])await db.delete(qaEscalationRecipients).where(eq(qaEscalationRecipients.id,c.id));
+ await db.delete(loans).where(eq(loans.id,loan.id));await db.delete(campaigns).where(eq(campaigns.id,camp.id));for(const c of [staff,self,...extraStaff])await db.delete(qaEscalationRecipients).where(eq(qaEscalationRecipients.id,c.id));
 });
-test('staff selection excludes the caller, uses configured local hours and deterministic priority',()=>{
- const at=new Date('2026-11-26T06:00:00Z');expect(candidateStaff([self,staff],phone.phoneE164,at).map(s=>s.id)).toEqual([staff.id]);expect(staffAvailable({...staff,availableStart:'09:00',availableEnd:'18:00'},new Date('2026-11-26T00:00:00Z'))).toBe(false);
- expect(staffAvailable({...staff,availableEnd:'12:00'},new Date('2026-11-26T06:25:00Z'),15)).toBe(false);expect(escalationPriority('SAFETY_ESCALATION')).toBe(1);expect(escalationPriority('DISPUTE_RESEARCH')).toBe(2);expect(escalationPriority('HARDSHIP')).toBe(3);
+test('staff selection excludes the caller, does not invent staff schedules and deterministic priority',()=>{
+ const at=new Date('2026-11-26T06:00:00Z');expect(candidateStaff([self,staff],phone.phoneE164,at).map(s=>s.id)).toEqual([staff.id]);expect(staffAvailable({...staff,availableStart:'09:00',availableEnd:'18:00'},new Date('2026-11-26T00:00:00Z'))).toBe(true);
+ expect(staffAvailable({...staff,availableEnd:'12:00'},new Date('2026-11-26T06:25:00Z'),15)).toBe(true);expect(escalationPriority('SAFETY_ESCALATION')).toBe(1);expect(escalationPriority('DISPUTE_RESEARCH')).toBe(2);expect(escalationPriority('HARDSHIP')).toBe(3);
 });
-test('browser phone continuation must be explained and agreed before either number is called',async()=>{
- const s=await makeSession(),before=created.length;const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Fixture request');expect(result.status).toBe('confirmation_required');expect(created.length).toBe(before);
+test('browser audio must be registered before a staff number is called',async()=>{
+ const s=await makeSession(),before=created.length;await db.update(conversationSessions).set({participantContext:{browserNameVerified:true,recordingConsent:true}}).where(eq(conversationSessions.id,s.id));
+ const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Fixture');expect(result.code).toBe('BROWSER_AUDIO_NOT_READY');expect(created.length).toBe(before);
 });
+
 test('staff ring is idempotent; acceptance calls the borrower once; both legs must join before connected',async()=>{
  const s=await makeSession(),before=created.length;const result=await startHumanHandoff(s.id,'HARDSHIP','Fixture hardship',undefined,true);expect(result.status).toBe('ringing');expect(created.length).toBe(before+1);expect(created.at(-1).to).toBe(staff.phoneE164);
  await startHumanHandoff(s.id,'HARDSHIP','Duplicate',undefined,true);expect(created.length).toBe(before+1);
  let row=await getHandoff(result.id!);expect((await signed(row.id,'offer',{CallSid:row.human_call_sid},false)).status).toBe(401);
- const acceptance={CallSid:row.human_call_sid,Digits:'1'};const response=await signed(row.id,'accept',acceptance);expect(response.status).toBe(200);expect(await response.text()).toContain('<Conference');expect(created.length).toBe(before+2);expect(created.at(-1).to).toBe(phone.phoneE164);
+ const acceptance={CallSid:row.human_call_sid,Digits:'1'};const response=await signed(row.id,'accept',acceptance);expect(response.status).toBe(200);expect(await response.text()).toContain('<Conference');expect(created.length).toBe(before+2);expect(created.at(-1).to.startsWith('client:servicing_')).toBe(true);
  await signed(row.id,'accept',acceptance);expect(created.length).toBe(before+2);row=await getHandoff(row.id);expect(row.status).toBe('connecting');
  const event={FriendlyName:`servicing-${row.id}`,ConferenceSid:'CF'+'a'.repeat(32),StatusCallbackEvent:'participant-join'};
  await signed(row.id,'conference-status',{...event,CallSid:row.human_call_sid});expect((await getHandoff(row.id)).status).toBe('connecting');
@@ -129,4 +133,26 @@ test('current local clock grounds tomorrow and availability returns real timesta
  expect(servicingClock('America/New_York',new Date('2026-12-08T02:00:00Z')).tomorrowDate).toBe('2026-12-08');
  const s=await makeSession(),before=created.length,result=await specialistAvailability(s,{relativeDay:'tomorrow',localTime:'12:00'});
  expect(result.slots.length).toBeGreaterThan(0);expect(result.slots[0].localDate).toBe(result.clock.tomorrowDate);expect(result.slots[0].localTime).toBe('12:00');expect(Date.parse(result.slots[0].scheduledDatetime)).toBeGreaterThan(Date.now());expect(result.reserved).toBe(false);expect(created.length).toBe(before);
+});
+
+test('busy and unanswered representatives advance once in editable priority order, then stop when exhausted',async()=>{
+ for(const [rank,number] of [[2,'+12025550181'],[3,'+12025550182']] as const){const [r]=await db.insert(qaEscalationRecipients).values({agentKey:crypto.randomUUID(),displayName:`Queue representative ${rank}`,phoneE164:number,phoneMasked:'fixture',handoffEnabled:true,routingRank:rank}).returning();extraStaff.push(r);}
+ const session=await makeSession(),before=created.length,result=await startHumanHandoff(session.id,'HUMAN_REQUESTED','Queue fixture',undefined,true);let row=await getHandoff(result.id!);const firstSid=row.human_call_sid;
+ await signed(row.id,'staff-status',{CallSid:firstSid,CallStatus:'no-answer'});row=await getHandoff(row.id);expect(row.contact_id).toBe(extraStaff[0].id);expect(created.length).toBe(before+2);
+ await signed(row.id,'staff-status',{CallSid:firstSid,CallStatus:'no-answer'});expect(created.length).toBe(before+2);
+ await signed(row.id,'staff-status',{CallSid:row.human_call_sid,CallStatus:'busy'});row=await getHandoff(row.id);expect(row.contact_id).toBe(extraStaff[1].id);expect(created.length).toBe(before+3);
+ await signed(row.id,'staff-status',{CallSid:row.human_call_sid,CallStatus:'no-answer'});expect((await getHandoff(row.id)).status).toBe('unavailable');expect(created.length).toBe(before+3);await finish(row.id);
+});
+
+test('browser routes to matching account phone, while telephone calls exclude that same representative',async()=>{
+ await db.update(qaEscalationRecipients).set({handoffEnabled:true}).where(eq(qaEscalationRecipients.id,self.id));
+ try{const browser=await makeSession(),result=await startHumanHandoff(browser.id,'HUMAN_REQUESTED','Different people on browser and phone');let row=await getHandoff(result.id!);expect(row.contact_id).toBe(self.id);expect(created.at(-1).to).toBe(phone.phoneE164);
+ await signed(row.id,'accept',{CallSid:row.human_call_sid,Digits:'1'});expect(created.at(-1).to.startsWith('client:')).toBe(true);await cancelHandoff(await getHandoff(row.id));
+ const telephone=await makeSession('PSTN'),pstn=await startHumanHandoff(telephone.id,'HUMAN_REQUESTED','Phone exclusion');row=await getHandoff(pstn.id!);expect(row.contact_id).not.toBe(self.id);await cancelHandoff(row);
+ }finally{await db.update(qaEscalationRecipients).set({handoffEnabled:false}).where(eq(qaEscalationRecipients.id,self.id));}
+});
+
+test('browser token is scoped to this session and grants incoming audio only',()=>{
+ const id=crypto.randomUUID(),token=browserVoiceToken(id),payload=JSON.parse(Buffer.from(token.split('.')[1],'base64url').toString());
+ expect(payload.grants.identity).toBe(browserIdentity(id));expect(payload.grants.voice.incoming.allow).toBe(true);expect(payload.grants.voice.outgoing).toBeUndefined();expect(payload.exp-payload.iat).toBe(3600);
 });

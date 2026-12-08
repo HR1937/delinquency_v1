@@ -13,6 +13,9 @@ const projectRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const testEnvPath = path.join(projectRoot, '.env.test');
 const defaultEnvPath = path.join(projectRoot, '.env');
 
+if (isTestEnv && !fs.existsSync(testEnvPath)) {
+  throw new Error('Tests require a root .env.test for a disposable local database. Refusing to fall back to the runtime .env.');
+}
 if (isTestEnv && fs.existsSync(testEnvPath)) {
   dotenv.config({ path: testEnvPath, override: true });
 } else if (fs.existsSync(defaultEnvPath)) {

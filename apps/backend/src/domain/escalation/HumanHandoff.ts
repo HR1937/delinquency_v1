@@ -1,3 +1,4 @@
+import {browserBridgeConfigured} from './BrowserVoiceBridge';
 import twilio from 'twilio';
 import {db} from '../../db/client';
 import {sql,eq} from 'drizzle-orm';
@@ -13,17 +14,11 @@ export const handoffBase=()=>new URL(config.PUBLIC_BASE_URL).origin;
 export const handoffUrl=(id:string,action:string)=>`${handoffBase()}/api/v1/webhooks/handoff/${id}/${action}`;
 export function escalationPriority(reason:string){return /SAFETY|DISTRESS/i.test(reason)?1:/LEGAL|DISPUTE|DECEASED|SCRA/i.test(reason)?2:/HARDSHIP|LOSS_MITIGATION/i.test(reason)?3:4;}
 export function staffAvailable(staff:any,at:Date,durationMinutes=0){
- if(!staff.isActive||!staff.handoffEnabled)return false;
- const parts=new Intl.DateTimeFormat('en-US',{timeZone:staff.timezoneIana,weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(at);
- const day=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].indexOf(parts.find(p=>p.type==='weekday')!.value);
- const time=parts.find(p=>p.type==='hour')!.value+':'+parts.find(p=>p.type==='minute')!.value;
- if(!Array.isArray(staff.workingDays)||!staff.workingDays.includes(day)||time<staff.availableStart||time>=staff.availableEnd)return false;
- if(durationMinutes){const end=new Date(at.getTime()+durationMinutes*60000);return staffAvailable(staff,new Date(end.getTime()-1))&&new Intl.DateTimeFormat('en-CA',{timeZone:staff.timezoneIana,dateStyle:'short'}).format(at)===new Intl.DateTimeFormat('en-CA',{timeZone:staff.timezoneIana,dateStyle:'short'}).format(end);}
- return true;
+ return !!staff.isActive&&!!staff.handoffEnabled;
 }
-export function candidateStaff(staff:any[],borrowerNumber:string,at=new Date(),duration=0){
+export function candidateStaff(staff:any[],borrowerNumber:string,at=new Date(),duration=0,excludeBorrower=true){
  const digits=(n:string)=>n.replace(/\D/g,'');
- return staff.filter(s=>digits(s.phoneE164)!==digits(borrowerNumber)&&staffAvailable(s,at,duration)).sort((a,b)=>a.routingRank-b.routingRank||a.id.localeCompare(b.id));
+ return staff.filter(s=>(!excludeBorrower||digits(s.phoneE164)!==digits(borrowerNumber))&&staffAvailable(s,at,duration)).sort((a,b)=>a.routingRank-b.routingRank||a.id.localeCompare(b.id));
 }
 export async function getHandoff(id:string){return (await db.execute(sql`SELECT * FROM human_handoffs WHERE id=${id}`))[0] as any;}
 export function handoffView(row:any){return row?{id:row.id,status:row.status,contactId:row.contact_id,expiresAt:row.expires_at,reason:row.failure_reason||null}:null;}
@@ -36,7 +31,12 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
  const existing=await latestHandoff(session.id);if(existing)return {success:!['failed','unavailable','cancelled','declined','unconfirmed'].includes(existing.status),...handoffView(existing),message:'Existing transfer request retained; no duplicate staff call was made.'};
  const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});if(!phone)throw new Error('Conversation contact missing.');
  if(!config.TWILIO_VOICE_NUMBER||!config.TWILIO_ACCOUNT_SID||!config.TWILIO_AUTH_TOKEN)throw new Error('Telephone integration is not configured.');
- if(session.transportType!=='PSTN'){if(phoneBridgeConsent!==true)return {success:false,status:'confirmation_required',message:'For a human handoff from this browser conversation, the representative will be called first, then we will call your contact number and join both phone lines. Ask permission to continue on the phone, then call this tool with phoneBridgeConsent true. No calls have been placed.'};const approval=await TelephoneDestinationPolicy.check(phone.phoneE164,clientOverride);if(!approval.permitted)throw new Error(approval.message);}
+ if(session.transportType!=='PSTN'){
+  if(!browserBridgeConfigured())return {success:false,status:'unavailable',code:'BROWSER_AUDIO_NOT_CONFIGURED',message:'The browser-to-phone audio bridge is not configured. Nobody was called. Do not claim the borrower number is busy or offer to call that same number twice.'};
+  const ready=(session.participantContext as any)?.browserAudioReadyAt;
+  if(!ready||Date.now()-Date.parse(ready)>3600000)return {success:false,status:'unavailable',code:'BROWSER_AUDIO_NOT_READY',message:'Representative browser audio is not connected yet. Ask the operator to enable representative audio in the conversation workspace. Nobody was called.'};
+ }
+
  let borrowerCallSid:string|null=null;
  if(session.transportType==='PSTN'){
   if(!session.vapiCallId)throw new Error('Provider call reference is missing.');
@@ -44,7 +44,7 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
   borrowerCallSid=call.data.phoneCallProviderId;
  }
  const roster=await db.query.qaEscalationRecipients.findMany();
- const candidates=candidateStaff(roster,phone.phoneE164);
+ const candidates=candidateStaff(roster,phone.phoneE164,new Date(),0,session.transportType==='PSTN');
  const eligible=[];for(const contact of candidates){if((await TelephoneDestinationPolicy.check(contact.phoneE164,clientOverride)).permitted)eligible.push(contact);}
  const reserved=await db.transaction(async tx=>{
   await tx.execute(sql`SELECT id FROM conversation_sessions WHERE id=${session.id} FOR UPDATE`);
@@ -53,9 +53,8 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
   for(const contact of eligible){
    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${contact.id}))`);
    const busy=await tx.execute(sql`SELECT id FROM human_handoffs WHERE contact_id=${contact.id} AND (status='connected' OR status IN ('reserved','ringing','accepted','connecting','unconfirmed') AND expires_at>now())`);
-   const booked=await tx.execute(sql`SELECT id FROM specialist_bookings WHERE contact_id=${contact.id} AND status='reserved' AND starts_at<now()+interval '15 minutes' AND ends_at>now()`);
-   if(busy.length||booked.length)continue;
-   const rows=await tx.execute(sql`INSERT INTO human_handoffs(conversation_session_id,escalation_id,contact_id,borrower_call_sid) VALUES(${session.id},${review.id},${contact.id},${borrowerCallSid}) RETURNING *`);
+   if(busy.length)continue;
+   const rows=await tx.execute(sql`INSERT INTO human_handoffs(conversation_session_id,escalation_id,contact_id,borrower_call_sid,attempted_contact_ids) VALUES(${session.id},${review.id},${contact.id},${borrowerCallSid},${JSON.stringify([contact.id])}::jsonb) RETURNING *`);
    await tx.update(humanEscalations).set({assignedContactId:contact.id,assignedTo:contact.displayName}).where(eq(humanEscalations.id,review.id));
    await tx.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||'{"paymentDiscussionStopped":true}'::jsonb`}).where(eq(conversationSessions.id,session.id));
    return {row:rows[0],contact};
@@ -63,7 +62,7 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
   return {unavailable:true,reviewId:review.id};
  });
  if('duplicate'in reserved)return {success:true,...handoffView(reserved.duplicate),message:'Transfer already requested; no second call was placed.'};
- if('unavailable'in reserved)return {success:false,execution:'review_saved',escalationId:reserved.reviewId,status:'unavailable',code:!candidates.length?'NO_STAFF_IN_CONFIGURED_HOURS':!eligible.length?'STAFF_DESTINATION_NOT_APPROVED':'STAFF_BUSY',clock:servicingClock(phone.timezoneIana||'UTC'),message:!candidates.length?'No eligible representative is within configured working hours now. Human review saved; no call placed. Use get_specialist_availability to find a real callback slot.':!eligible.length?'Available staff destinations are not approved by the telephone provider. No call placed; human review saved.':'Representatives are already occupied or reserved. Use get_specialist_availability for a callback slot; no live connection is confirmed.'};
+ if('unavailable'in reserved)return {success:false,execution:'review_saved',escalationId:reserved.reviewId,status:'unavailable',code:!candidates.length?'NO_ENABLED_REPRESENTATIVE':!eligible.length?'STAFF_DESTINATION_NOT_APPROVED':'STAFF_BUSY',clock:servicingClock(phone.timezoneIana||'UTC'),message:!candidates.length?'No eligible representative is enabled in the human queue. Human review saved; no call placed. Use get_specialist_availability to find a real callback slot.':!eligible.length?'Available staff destinations are not approved by the telephone provider. No call placed; human review saved.':'Representatives are already occupied or reserved. Use get_specialist_availability for a callback slot; no live connection is confirmed.'};
  const row=reserved.row as any,client=clientOverride||handoffClient();
  try{
   await db.execute(sql`UPDATE human_handoffs SET status='ringing' WHERE id=${row.id}`);
@@ -88,9 +87,9 @@ export async function cancelHandoff(row:any,clientOverride?:any,endConversation=
  for(const sid of [row.human_call_sid,...(endBorrower?[row.borrower_call_sid]:[])].filter(Boolean))await client.calls(sid).update({status:'completed'}).catch(()=>{});
 }
 
-export async function notifyHandoffFailure(row:any){
+export async function notifyHandoffFailure(row:any,announcement?:string){
  try{const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,row.conversation_session_id)});if(!session?.vapiCallId||session.endedAt)return;const result=await VapiClient.getCall(session.vapiCallId);if(!result.ok||result.data.status!=='in-progress'||!result.data.monitor?.controlUrl)return;const url=new URL(result.data.monitor.controlUrl);if(url.protocol!=='https:'||!url.hostname.endsWith('.vapi.ai'))return;
- await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${config.VAPI_PUBLIC_KEY}`},body:JSON.stringify({type:'add-message',message:{role:'system',content:'The backend confirms that the requested human connection did not complete. Tell the caller truthfully and offer to check a specialist callback at their preferred time using specialist true. Do not claim any appointment before the backend reserves it.'},triggerResponseEnabled:true}),signal:AbortSignal.timeout(5000)});
+ await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${config.VAPI_PUBLIC_KEY}`},body:JSON.stringify(announcement?{type:'say',content:'Just one more moment. I am trying the next representative.'}:{type:'add-message',message:{role:'system',content:'The backend confirms that the requested human connection did not complete. Tell the caller truthfully and offer to check a specialist callback at their preferred time using specialist true. Do not claim any appointment before the backend reserves it.'},triggerResponseEnabled:true}),signal:AbortSignal.timeout(5000)});
  }catch{/* Stored status and the operator UI retain the failure even if the active audio control is unavailable. */}
 }
 
@@ -112,7 +111,7 @@ export async function reserveSpecialist(tx:any,session:any,at:Date){
 /** An ended AI call must not leave a representative ringing. Accepted transfers own their phone legs. */
 export async function cancelPendingHandoff(sessionId:string){
  const row=await latestHandoff(sessionId);
- if(row&&['reserved','ringing'].includes(row.status))await cancelHandoff(row,undefined,true);
+ if(row&&['reserved','ringing','retry_pending'].includes(row.status))await cancelHandoff(row,undefined,true);
 }
 
 export function servicingClock(timezone:string,now=new Date()){
@@ -137,4 +136,36 @@ export async function specialistAvailability(session:any,options:{relativeDay?:s
   if(staff)slots.push({scheduledDatetime:at.toISOString(),timezone:phone.timezoneIana,localDate:local.localDate,localTime,staffName:staff.displayName});
  }
  return {success:true,clock,slots,reserved:false,message:'These are available configured staff slots, not confirmed appointments. Use the returned exact timestamp with schedule_callback specialist true after the caller agrees. Booking rechecks availability.'};
+}
+
+/** Advance only on a confirmed unanswered/busy/declined leg; uncertain requests never redial. */
+export async function advanceHumanQueue(previous:any){
+ const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,previous.conversation_session_id)});
+ if(!session||session.endedAt)return false;
+ const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});
+ if(!phone?.isActive||phone.dnc)return false;
+ const stops=await db.query.dncRecords.findMany({where:(d,{and,eq})=>and(eq(d.loanId,session.loanId!),eq(d.isActive,true))});if(stops.some(d=>['account','both'].includes(d.scope)||d.phoneNumberId===phone.id))return false;
+ const roster=candidateStaff(await db.query.qaEscalationRecipients.findMany(),phone.phoneE164,new Date(),0,session.transportType==='PSTN');
+ const tried=new Set([...(previous.attempted_contact_ids||[]),previous.contact_id]);
+ for(const contact of roster.filter(c=>!tried.has(c.id))){
+  if(!(await TelephoneDestinationPolicy.check(contact.phoneE164)).permitted)continue;
+  const claimed=await db.transaction(async tx=>{
+   await tx.execute(sql`SELECT id FROM human_handoffs WHERE id=${previous.id} FOR UPDATE`);
+   const fresh=(await tx.execute(sql`SELECT * FROM human_handoffs WHERE id=${previous.id}`))[0] as any;
+   if(!fresh||!['unavailable','declined'].includes(fresh.status)||fresh.human_call_sid!==previous.human_call_sid)return false;
+   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${contact.id}))`);
+   const busy=await tx.execute(sql`SELECT id FROM human_handoffs WHERE id<>${previous.id} AND contact_id=${contact.id} AND (status='connected' OR status IN ('reserved','ringing','accepted','connecting','retry_pending','unconfirmed') AND expires_at>now())`);
+   if(busy.length)return false;
+   await tx.execute(sql`UPDATE human_handoffs SET contact_id=${contact.id},attempted_contact_ids=${JSON.stringify([...tried,contact.id])}::jsonb,status='retry_pending',failure_reason='Trying the next representative after no answer, busy or decline',expires_at=now()+interval '3 minutes',updated_at=now() WHERE id=${previous.id}`);
+   await tx.update(humanEscalations).set({assignedContactId:contact.id,assignedTo:contact.displayName,updatedAt:new Date()}).where(eq(humanEscalations.id,previous.escalation_id));return true;
+  });
+  if(!claimed)continue;
+  await notifyHandoffFailure(previous,'The previous representative was busy, did not answer or declined. Tell the borrower: Just one more moment, I am trying the next representative. Do not offer a callback yet; the backend is calling the next person now.');
+  const ready=await db.execute(sql`UPDATE human_handoffs SET status='ringing',human_call_sid=NULL,updated_at=now() WHERE id=${previous.id} AND status='retry_pending' RETURNING id`);
+  if(!ready.length)return false;
+  try{const call=await handoffClient().calls.create({from:config.TWILIO_VOICE_NUMBER,to:contact.phoneE164,url:handoffUrl(previous.id,'offer'),method:'POST',timeout:25,statusCallback:handoffUrl(previous.id,'staff-status'),statusCallbackMethod:'POST',statusCallbackEvent:['initiated','ringing','answered','completed']});await db.execute(sql`UPDATE human_handoffs SET human_call_sid=${call.sid},updated_at=now() WHERE id=${previous.id} AND status='ringing' AND human_call_sid IS NULL`);}
+  catch{await db.execute(sql`UPDATE human_handoffs SET status='unconfirmed',failure_reason='Next staff dial could not be confirmed; automatic retries stopped',updated_at=now() WHERE id=${previous.id}`);}
+  return true;
+ }
+ return false;
 }

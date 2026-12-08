@@ -1,7 +1,6 @@
 import {outcomeLabel} from './conversationState';
-import { useEffect, useRef, useState } from 'react';
-import { ArrowDown, Mic, MicOff, PhoneOff } from 'lucide-react';
-import { isNearTranscriptBottom } from './conversationState';
+import { useEffect, useRef } from 'react';
+import { Mic, MicOff, PhoneOff } from 'lucide-react';
 import type { ConversationEvent, TranscriptLine } from './conversationState';
 
 type Props = {
@@ -13,11 +12,11 @@ type Props = {
 const labels: Record<string, string> = { idle:'Not started', authorizing:'Checking contact and campaign', requesting_microphone:'Requesting microphone access', connecting:'Connecting', connected:'Connected', ending:'Ending conversation', disconnected:'Disconnected', failed:'Connection failed' };
 export default function LiveConversation(p: Props) {
   const viewport = useRef<HTMLDivElement>(null);
-  const following = useRef(true);
-  const [unread, setUnread] = useState(false);
-  const latest = () => { const el = viewport.current; if (el) el.scrollTop = el.scrollHeight; following.current = true; setUnread(false); };
+  const latest = () => { const el = viewport.current; if (el) el.scrollTop = el.scrollHeight; };
   useEffect(() => {
-    if (following.current) latest(); else setUnread(true);
+    latest();
+    const frame=requestAnimationFrame(latest);
+    return()=>cancelAnimationFrame(frame);
   }, [p.transcript, p.partial]);
   useEffect(() => { if (p.phase === 'authorizing') latest(); }, [p.phase]);
   return <section className="live-workspace" aria-label="Live browser conversation">
@@ -26,12 +25,11 @@ export default function LiveConversation(p: Props) {
     </header>
     <div className="live-layout"><div className="live-main">
       {p.error && <div className="voice-error" role="alert">{p.error}</div>}
-      <div className="live-transcript" ref={viewport} role="log" aria-label="Conversation transcript" aria-live="polite" aria-relevant="additions text" tabIndex={0} onScroll={() => { const el = viewport.current!; following.current = isNearTranscriptBottom(el.scrollHeight, el.scrollTop, el.clientHeight); if (following.current) setUnread(false); }}>
+      <div className="live-transcript" ref={viewport} role="log" aria-label="Conversation transcript" aria-live="polite" aria-relevant="additions text" tabIndex={0}>
         {!p.transcript.length && !p.partial.user && !p.partial.assistant && <div className="voice-empty"><Mic size={28}/><h3>{p.phase === 'connected' ? 'Ready to listen' : 'Your conversation appears here'}</h3><p>{p.phase === 'requesting_microphone' ? 'Allow access to your microphone when the browser asks.' : 'Borrower and assistant speech appear as Vapi sends transcript events. Use your microphone and speakers or headphones.'}</p></div>}
         {p.transcript.map((line, index) => <article className={`speech-bubble ${line.role}`} key={index}><header><strong>{line.role === 'user' ? 'Borrower / participant' : 'Assistant'}</strong><time dateTime={line.timestamp}>{new Date(line.timestamp).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' })}</time></header><p>{line.text}</p></article>)}
         {(['assistant', 'user'] as const).map(role => p.partial[role] ? <article className={`speech-bubble partial ${role}`} key={`partial-${role}`}><header><strong>{role === 'user' ? 'Borrower / participant' : 'Assistant'}</strong><small>Live transcription</small></header><p>{p.partial[role]}</p></article> : null)}
       </div>
-      {unread && <button className="latest-message" onClick={latest}><ArrowDown size={15}/>Return to latest message</button>}
       <footer className="live-footnote">Browser audio only · Telephone calling is separate · SMS requires permission and enabled messaging · Interim words may change</footer>
     </div><aside className="live-context"><h3>Conversation context</h3><dl><dt>Account</dt><dd>{p.loanNumber || 'Select an enrolled account'}</dd><dt>Campaign</dt><dd>{p.campaign || 'Not selected'}</dd><dt>Contact</dt><dd>{p.contact || 'Not selected'}</dd><dt>Borrower timezone</dt><dd>{p.timezone || 'Not recorded'}</dd></dl>
       {p.blockers.length > 0 && <div className="voice-blockers"><h3>Before starting</h3>{p.blockers.map((b, i) => <p key={i}>{b}</p>)}</div>}
