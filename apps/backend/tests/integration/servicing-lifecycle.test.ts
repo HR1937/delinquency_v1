@@ -114,3 +114,15 @@ test('SMS status requires Twilio signature, and an old queued callback cannot un
   expect((await db.query.smsMessages.findFirst({where:(s,{eq})=>eq(s.id,row!.id)}))?.status).toBe('delivered');
  }finally{config.TWILIO_AUTH_TOKEN=beforeToken;}
 });
+
+test('a hallucinated past callback date reports the actual cause and persists the failed tool receipt',async()=>{
+ const s=await makeSession();const result=await tool(s,'schedule-callback',{scheduledDatetime:'2024-06-07T12:00:00+05:30',timezone:'Asia/Kolkata',specialist:true});
+ expect(result.code).toBe('CALLBACK_IN_PAST');expect(result.clock.tomorrowDate).toMatch(/^20[0-9]{2}-/);expect(Date.parse(result.clock.nowUtc)).toBeGreaterThan(Date.parse('2026-01-01'));
+ const stored=await db.query.conversationSessions.findFirst({where:(x,{eq})=>eq(x.id,s.id)});expect((stored?.toolInvocations as any[]).some(t=>t.result?.code==='CALLBACK_IN_PAST')).toBe(true);
+});
+
+test('disabled SMS reports the actual switch while account context and availability clock remain usable',async()=>{
+ await OperationalSettingsService.updateSettings({smsEnabled:false},'fixture');
+ try{const s=await makeSession(),context=await tool(s,'get-borrower-context');expect(context.success).toBe(true);expect(context.context.paymentChannelReason).toBe('SMS_DISABLED_BY_OPERATOR');expect(context.context.pastDueAmount).toBeTruthy();expect(context.context.clock.timezone).toBe('Asia/Kolkata');const slots=await tool(s,'get-specialist-availability',{relativeDay:'tomorrow',localTime:'12:00'});expect(slots.success).toBe(true);expect(slots.reserved).toBe(false);}
+ finally{await OperationalSettingsService.updateSettings({smsEnabled:true},'fixture');}
+});

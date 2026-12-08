@@ -6,7 +6,7 @@ import {config} from '../../src/config';
 import {sql,eq} from 'drizzle-orm';
 import {loans,borrowers,phoneNumbers,campaigns,conversationSessions,qaEscalationRecipients,humanEscalations,stateChangeLog,callbacks,scheduledJobs,servicingOutbox} from '../../src/db/schema';
 import {assertDisposableTestDatabase} from '../test-cleanup';
-import {candidateStaff,staffAvailable,startHumanHandoff,humanProvider,conferenceXml,getHandoff,reserveSpecialist,escalationPriority,cancelHandoff,cancelPendingHandoff} from '../../src/domain/escalation/HumanHandoff';
+import {candidateStaff,staffAvailable,startHumanHandoff,humanProvider,conferenceXml,getHandoff,reserveSpecialist,escalationPriority,cancelHandoff,cancelPendingHandoff,specialistAvailability,servicingClock} from '../../src/domain/escalation/HumanHandoff';
 import {TelephoneDestinationPolicy} from '../../src/providers/twilio/TelephoneDestinationPolicy';
 import {VapiClient} from '../../src/providers/vapi/VapiClient';
 import {updateCallback} from '../../src/domain/campaigns/CallbackLifecycle';
@@ -122,4 +122,11 @@ test('rescheduling and cancelling specialist callbacks release the exact reserve
  expect((await db.query.scheduledJobs.findFirst({where:(j,{eq})=>eq(j.id,job.id)}))?.status).toBe('awaiting_staff');
  await updateCallback(cb.id,{status:'cancelled'},'isolated_fixture');
  slots=await db.execute(sql`SELECT status FROM specialist_bookings WHERE callback_id=${cb.id}`);expect(slots.every(x=>x.status==='cancelled')).toBe(true);
+});
+
+test('current local clock grounds tomorrow and availability returns real timestamps without dialing',async()=>{
+ expect(servicingClock('Asia/Kolkata',new Date('2026-12-08T20:00:00Z')).tomorrowDate).toBe('2026-12-10');
+ expect(servicingClock('America/New_York',new Date('2026-12-08T02:00:00Z')).tomorrowDate).toBe('2026-12-08');
+ const s=await makeSession(),before=created.length,result=await specialistAvailability(s,{relativeDay:'tomorrow',localTime:'12:00'});
+ expect(result.slots.length).toBeGreaterThan(0);expect(result.slots[0].localDate).toBe(result.clock.tomorrowDate);expect(result.slots[0].localTime).toBe('12:00');expect(Date.parse(result.slots[0].scheduledDatetime)).toBeGreaterThan(Date.now());expect(result.reserved).toBe(false);expect(created.length).toBe(before);
 });

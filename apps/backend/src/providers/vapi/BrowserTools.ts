@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { config } from '../../config';
 export const browserToolNames: Record<string,string> = {
-  get_borrower_context:'get-borrower-context', verify_identity:'verify-identity', send_payment_link:'send-payment-link',
+  get_borrower_context:'get-borrower-context', get_specialist_availability:'get-specialist-availability', verify_identity:'verify-identity', send_payment_link:'send-payment-link',
   schedule_callback:'schedule-callback', transfer_to_live_agent:'transfer-to-agent', transfer_to_agent:'transfer-to-agent',
   flag_compliance_event:'flag-compliance-event', log_disposition:'log-disposition',
   prepare_closing:'prepare-closing', save_contact_restriction:'save-contact-restriction',
@@ -13,7 +13,8 @@ export function validBrowserSignature(id:string,token:string) {
 }
 export function browserTools(url:string) {
   const definitions: Array<[string,string,Record<string,unknown>,string[]]> = [
-    ['get_borrower_context','Read current servicing context for this conversation.',{},[]],
+    ['get_borrower_context','Read current servicing context, authoritative current local date/time and exact channel availability reasons.',{},[]],
+    ['get_specialist_availability','Look up actual configured human callback slots. Use relativeDay tomorrow and localTime HH:mm for tomorrow at a stated time. Omit filters for earliest available. Copy returned timestamps into schedule_callback; do not invent dates.',{relativeDay:{type:'string',enum:['tomorrow']},localTime:{type:'string',pattern:'^([01][0-9]|2[0-3]):[0-5][0-9]$'}},[]],
     ['verify_identity','Verify identity. In browser name-only tests, ask for spelling when nextAction is ask_spelling, then retry with the spelledFirstName and spelledLastName. Never infer success from a near match.',{method:{type:'string',enum:['name','reference_number','dob_address']},response:{type:'object',properties:{fullName:{type:'string'},spelledFirstName:{type:'string'},spelledLastName:{type:'string'},recordingConsent:{type:'boolean'},referenceNumber:{type:'string'},dob:{type:'string'},addressLine1:{type:'string'}}}},['method','response']],
     ['send_payment_link','Send a payment information link by SMS only after the verified person explicitly requests it. It never collects funds or confirms payment. Settings and recipient authorization must permit sending.',{channel:{type:'string',enum:['sms']},consent:{type:'boolean'},amount:{type:'number'}},['channel','consent']],
     ['prepare_closing','After a saved disposition and a resolved conversation, arm a five-second silence closing. Say one brief final statement, then listen. Never use during an unresolved question or spelling correction.',{},[]],

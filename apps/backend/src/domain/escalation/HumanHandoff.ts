@@ -63,7 +63,7 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
   return {unavailable:true,reviewId:review.id};
  });
  if('duplicate'in reserved)return {success:true,...handoffView(reserved.duplicate),message:'Transfer already requested; no second call was placed.'};
- if('unavailable'in reserved)return {success:false,execution:'review_saved',escalationId:reserved.reviewId,status:'unavailable',message:'No eligible staff member is available now. Human review was saved, but nobody was called or connected. Ask for a preferred callback time; only confirm after a staff slot is reserved.'};
+ if('unavailable'in reserved)return {success:false,execution:'review_saved',escalationId:reserved.reviewId,status:'unavailable',code:!candidates.length?'NO_STAFF_IN_CONFIGURED_HOURS':!eligible.length?'STAFF_DESTINATION_NOT_APPROVED':'STAFF_BUSY',clock:servicingClock(phone.timezoneIana||'UTC'),message:!candidates.length?'No eligible representative is within configured working hours now. Human review saved; no call placed. Use get_specialist_availability to find a real callback slot.':!eligible.length?'Available staff destinations are not approved by the telephone provider. No call placed; human review saved.':'Representatives are already occupied or reserved. Use get_specialist_availability for a callback slot; no live connection is confirmed.'};
  const row=reserved.row as any,client=clientOverride||handoffClient();
  try{
   await db.execute(sql`UPDATE human_handoffs SET status='ringing' WHERE id=${row.id}`);
@@ -113,4 +113,28 @@ export async function reserveSpecialist(tx:any,session:any,at:Date){
 export async function cancelPendingHandoff(sessionId:string){
  const row=await latestHandoff(sessionId);
  if(row&&['reserved','ringing'].includes(row.status))await cancelHandoff(row,undefined,true);
+}
+
+export function servicingClock(timezone:string,now=new Date()){
+ const date=new Intl.DateTimeFormat('en-CA',{timeZone:timezone,year:'numeric',month:'2-digit',day:'2-digit'}).format(now);
+ const tomorrow=new Date(date+'T12:00:00Z');tomorrow.setUTCDate(tomorrow.getUTCDate()+1);
+ return {nowUtc:now.toISOString(),timezone,localDate:date,tomorrowDate:tomorrow.toISOString().slice(0,10),localDateTime:new Intl.DateTimeFormat('en-GB',{timeZone:timezone,dateStyle:'full',timeStyle:'short'}).format(now)};
+}
+export async function specialistAvailability(session:any,options:{relativeDay?:string;localTime?:string}={},now=new Date()){
+ const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId)});
+ if(!phone?.timezoneIana)throw new Error('Borrower timezone is missing.');
+ const clock=servicingClock(phone.timezoneIana,now);
+ const [roster,bookings]=await Promise.all([db.query.qaEscalationRecipients.findMany(),db.execute(sql`SELECT contact_id,starts_at,ends_at FROM specialist_bookings WHERE status='reserved' AND ends_at>now()`)]);
+ const slots:any[]=[];const start=Math.ceil((now.getTime()+60000)/900000)*900000;
+ for(let time=start;time<=now.getTime()+7*86400000&&slots.length<5;time+=900000){
+  const at=new Date(time),local=servicingClock(phone.timezoneIana,at);
+  if(local.localDate>clock.tomorrowDate&&options.relativeDay==='tomorrow')break;
+  if(options.relativeDay==='tomorrow'&&local.localDate!==clock.tomorrowDate)continue;
+  const localTime=new Intl.DateTimeFormat('en-GB',{timeZone:phone.timezoneIana,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(at);
+  if(options.localTime&&localTime!==options.localTime)continue;
+  if(localTime<'08:00'||localTime>='21:00')continue;
+  const staff=candidateStaff(roster,phone.phoneE164,at,15).find(r=>!bookings.some((b:any)=>b.contact_id===r.id&&new Date(b.starts_at).getTime()<time+900000&&new Date(b.ends_at).getTime()>time));
+  if(staff)slots.push({scheduledDatetime:at.toISOString(),timezone:phone.timezoneIana,localDate:local.localDate,localTime,staffName:staff.displayName});
+ }
+ return {success:true,clock,slots,reserved:false,message:'These are available configured staff slots, not confirmed appointments. Use the returned exact timestamp with schedule_callback specialist true after the caller agrees. Booking rechecks availability.'};
 }
