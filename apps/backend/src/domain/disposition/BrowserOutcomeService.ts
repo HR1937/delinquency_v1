@@ -17,6 +17,10 @@ export async function saveBrowserOutcome(sessionId:string, disposition:string, r
     await tx.execute(sql`SELECT id FROM conversation_sessions WHERE id=${sessionId} FOR UPDATE`);
     const session=await tx.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,sessionId)});
     if(!session?.loanId||session.sourceProvenance==='internal_team_test')throw new Error('A borrower account is required for servicing outcomes.');
+    const callback=await tx.query.callbacks.findFirst({where:(c,{and,eq})=>and(eq(c.conversationSessionId,session.id),eq(c.status,'scheduled'))});
+    if((disposition==='RPC_CALLBACK_REQUESTED'||outcome.callbackScheduled===true)&&!callback)throw new Error('No callback was saved. Run schedule_callback successfully before claiming a callback outcome.');
+    outcome.callbackScheduled=!!callback;if(callback){outcome.callbackId=callback.id;outcome.callbackScheduledDatetime=callback.callbackScheduledDatetime.toISOString();}
+
     disposition=browserReceipt(session,Array.isArray(session.transcript)?session.transcript:[],disposition).disposition||disposition;
     if(outcome.disposition)outcome.disposition=disposition;
     if(disposition.startsWith('NO_RPC_'))outcome.rpc=false;

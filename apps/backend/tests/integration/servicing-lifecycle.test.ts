@@ -126,3 +126,8 @@ test('disabled SMS reports the actual switch while account context and availabil
  try{const s=await makeSession(),context=await tool(s,'get-borrower-context');expect(context.success).toBe(true);expect(context.context.paymentChannelReason).toBe('SMS_DISABLED_BY_OPERATOR');expect(context.context.pastDueAmount).toBeTruthy();expect(context.context.clock.timezone).toBe('Asia/Kolkata');const slots=await tool(s,'get-specialist-availability',{relativeDay:'tomorrow',localTime:'12:00'});expect(slots.success).toBe(true);expect(slots.reserved).toBe(false);}
  finally{await OperationalSettingsService.updateSettings({smsEnabled:true},'fixture');}
 });
+
+test('a callback outcome cannot be saved without an actual scheduled callback',async()=>{
+ const s=await makeSession();const result=await tool(s,'log-disposition',{disposition:'RPC_CALLBACK_REQUESTED',structuredOutcome:{callbackScheduled:true}});
+ expect(result.success).toBe(false);expect(result.error).toContain('No callback was saved');
+});

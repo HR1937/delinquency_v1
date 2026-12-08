@@ -61,7 +61,7 @@ handoffWebhooks.post('/:id/:action',async c=>{
   if(!currentSession||currentSession.endedAt&&!['accepted','connecting','connected'].includes(row.status)||!currentPhone?.isActive||currentPhone.dnc||stops.some(d=>['account','both'].includes(d.scope)||d.phoneNumberId===currentPhone.id)){await db.execute(sql`UPDATE human_handoffs SET status='cancelled',failure_reason='Caller ended or contact suppression changed before acceptance',updated_at=now() WHERE id=${id}`);response.hangup();return c.body(response.toString(),200,{'Content-Type':'text/xml'});}
   if(body.Digits==='1'&&['accepted','connecting','connected'].includes(row.status))return c.body(conferenceXml(id,'staff'),200,{'Content-Type':'text/xml'});
   if(body.Digits!=='1'||!['ringing','reserved'].includes(row.status)||new Date(row.expires_at)<=new Date()){
-   const declined=await db.execute(sql`UPDATE human_handoffs SET status='declined',failure_reason='Representative declined or did not confirm acceptance',updated_at=now() WHERE id=${id} AND human_call_sid=${String(body.CallSid)} AND status IN ('ringing','reserved') RETURNING id`);if(!declined.length){response.hangup();return c.body(response.toString(),200,{'Content-Type':'text/xml'});}if(!await advanceHumanQueue(row))void notifyHandoffFailure(row);response.say('The conversation was not connected.');response.hangup();
+   const declined=await db.execute(sql`UPDATE human_handoffs SET status='retry_pending',failure_reason='Representative declined or did not confirm acceptance',updated_at=now() WHERE id=${id} AND human_call_sid=${String(body.CallSid)} AND status IN ('ringing','reserved') RETURNING id`);if(!declined.length){response.hangup();return c.body(response.toString(),200,{'Content-Type':'text/xml'});}if(!await advanceHumanQueue(row)){await db.execute(sql`UPDATE human_handoffs SET status='unavailable' WHERE id=${id} AND status='retry_pending' AND human_call_sid=${String(body.CallSid)}`);void notifyHandoffFailure(row);}response.say('The conversation was not connected.');response.hangup();
   }else{
    const claimed=await db.execute(sql`UPDATE human_handoffs SET status='accepted',updated_at=now() WHERE id=${id} AND human_call_sid=${String(body.CallSid)} AND status IN ('ringing','reserved') RETURNING id`);if(!claimed.length)return c.body(conferenceXml(id,'staff'),200,{'Content-Type':'text/xml'});
    if(row.borrower_call_sid){
@@ -75,11 +75,12 @@ handoffWebhooks.post('/:id/:action',async c=>{
   }
  }
  if(action==='staff-status'){
+  if(row.status==='retry_pending')return c.text('OK');
   if(['busy','no-answer','failed','canceled','completed'].includes(body.CallStatus)&&!['connected','completed','cancelled','declined','failed'].includes(row.status)){
-   const claimed=await db.execute(sql`UPDATE human_handoffs SET status='unavailable',failure_reason=${`Representative call ended: ${body.CallStatus}; no completed handoff confirmed`},updated_at=now() WHERE id=${id} AND human_call_sid=${String(body.CallSid)} AND status=${row.status} RETURNING id`);
+   const claimed=await db.execute(sql`UPDATE human_handoffs SET status=${['ringing','reserved'].includes(row.status)?'retry_pending':'unavailable'},failure_reason=${`Representative call ended: ${body.CallStatus}; no completed handoff confirmed`},updated_at=now() WHERE id=${id} AND human_call_sid=${String(body.CallSid)} AND status=${row.status} RETURNING id`);
    if(!claimed.length)return c.text('OK');
    if(row.borrower_call_sid&&(row.status==='connecting'||row.human_joined_at))await handoffClient().calls(row.borrower_call_sid).update({status:'completed'}).catch(()=>{});
-   if(!['ringing','reserved'].includes(row.status)||!await advanceHumanQueue(row))void notifyHandoffFailure(row);
+   if(!['ringing','reserved'].includes(row.status)||!await advanceHumanQueue(row)){await db.execute(sql`UPDATE human_handoffs SET status='unavailable' WHERE id=${id} AND status='retry_pending' AND human_call_sid=${String(body.CallSid)}`);void notifyHandoffFailure(row);}
   }
   return c.text('OK');
  }

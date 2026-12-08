@@ -152,7 +152,7 @@ export async function advanceHumanQueue(previous:any){
   const claimed=await db.transaction(async tx=>{
    await tx.execute(sql`SELECT id FROM human_handoffs WHERE id=${previous.id} FOR UPDATE`);
    const fresh=(await tx.execute(sql`SELECT * FROM human_handoffs WHERE id=${previous.id}`))[0] as any;
-   if(!fresh||!['unavailable','declined'].includes(fresh.status)||fresh.human_call_sid!==previous.human_call_sid)return false;
+   if(!fresh||!['unavailable','declined','retry_pending'].includes(fresh.status)||fresh.human_call_sid!==previous.human_call_sid)return false;
    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${contact.id}))`);
    const busy=await tx.execute(sql`SELECT id FROM human_handoffs WHERE id<>${previous.id} AND contact_id=${contact.id} AND (status='connected' OR status IN ('reserved','ringing','accepted','connecting','retry_pending','unconfirmed') AND expires_at>now())`);
    if(busy.length)return false;
