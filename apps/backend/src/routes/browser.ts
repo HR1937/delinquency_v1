@@ -1,4 +1,5 @@
 import {humanAudioMode} from '../domain/escalation/HumanHandoff';
+import {cancelSessionCallbacks,sameCallbackTimezone} from '../domain/campaigns/CallbackLifecycle';
 import {browserBridgeConfigured} from '../domain/escalation/BrowserVoiceBridge';
 import {startHumanHandoff,reserveSpecialist,latestHandoff,escalationPriority,cancelPendingHandoff,servicingClock,specialistAvailability} from '../domain/escalation/HumanHandoff';
 import {sendPaymentInformationLink} from '../domain/servicing/PaymentLinks';
@@ -187,7 +188,7 @@ export async function browserToolBoundary(c: any, next: any) {
       await db.insert(stateChangeLog).values({loanId:session.loanId,sessionId:session.sessionId,fieldName:'browser_practice_identity_checked',newValue:{verified:result.verified,method:'browser_test_name_only',recordingConsent:result.recordingConsent,attempt:result.nameVerificationAttempts,nextAction:result.nextAction},changedBy:'vapi_provider'});
       return c.json({success:true,execution:'evaluated',verificationLevel:'browser_test_name_only',...result});
     }
-    if(browserPractice&&!identity.browserNameVerified&&!['verify-identity','flag-compliance-event','transfer-to-agent'].includes(tool)&&!(tool==='log-disposition'&&String(raw.disposition||raw.structuredOutcome?.disposition||'').startsWith('NO_RPC_'))){
+    if(browserPractice&&!identity.browserNameVerified&&!['verify-identity','flag-compliance-event','transfer-to-agent','cancel-callback'].includes(tool)&&!(tool==='log-disposition'&&String(raw.disposition||raw.structuredOutcome?.disposition||'').startsWith('NO_RPC_'))){
       return c.json({success:false,execution:'rejected',error:'BROWSER_IDENTITY_REQUIRED',message:'Ask for the full name and recording permission, then use verify_identity. Do not disclose account details.'});
     }
     if(tool==='prepare-closing'){
@@ -206,6 +207,11 @@ export async function browserToolBoundary(c: any, next: any) {
       result={success:true,restrictionId:r.id,message:'Temporary no-call interval saved and enforced by pre-dial checks. This is not permanent DNC.'};
     }
     if(tool==='get-specialist-availability')result=await specialistAvailability(session,{relativeDay:raw.relativeDay,localTime:raw.localTime});
+    if(tool==='cancel-callback'){
+      if(raw.confirmed!==true)return c.json({success:false,message:'Explicit borrower request to cancel is required.'},400);
+      try{const ids=await db.transaction(async tx=>{await tx.execute(sql`SELECT id FROM conversation_sessions WHERE id=${session.id} FOR UPDATE`);return cancelSessionCallbacks(tx,session.id,'vapi_provider_assistant','Borrower cancelled the callback during this conversation.');});result={success:true,execution:'cancelled_locally',cancelledCallbackIds:ids,message:ids.length?'Callback and pending work cancelled. No callback remains scheduled by this conversation. Log the updated outcome.':'No scheduled callback exists in this conversation. No other conversation was changed.'};}
+      catch(error){return c.json({success:false,message:(error as Error).message},409);}
+    }
     if (tool === 'get-borrower-context') result = { success: true, execution: 'read', context: { clock:servicingClock((await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)}))?.timezoneIana||'UTC'),humanHandoff:{audioMode:humanAudioMode(session),available:humanAudioMode(session)==='phone'||browserBridgeConfigured(),reason:humanAudioMode(session)==='browser'&&!browserBridgeConfigured()?'BROWSER_AUDIO_NOT_CONFIGURED':null},paymentChannelReason:settings.effective.sms?'SMS_LINK_AVAILABLE':!settings.smsEnabled?'SMS_DISABLED_BY_OPERATOR':'SMS_DISABLED_BY_DEPLOYMENT',accountStatus:{hardship:loan?.hasLossMitigation,dispute:loan?.hasActiveDispute},recordPurpose:loan?.recordPurpose,borrowerName: `${borrower?.firstName || ''} ${borrower?.lastName || ''}`.trim(), loanNumberMasked: `****${loan?.loanNumber.slice(-4)}`, pastDueAmount: loan?.pastDueAmount, totalToCure: loan?.totalToCure, dpd: loan?currentDpd(loan):null, nextDueDate: loan?.nextDueDate,availablePaymentChannels:{smsInformationLink:settings.effective.sms,secureIvr:false,approvedWebsiteUrl:null,approvedCustomerServiceNumber:null},instructions:'Offer only the channels actually listed as available. If SMS is off explain that text messaging is currently switched off, not that the borrower is ineligible or the servicer withheld approval. Still discuss the verified account and ask about the payment situation. No generic website or customer-service number is configured; a requested SMS information link is a distinct tool-generated channel.' } };
     if (tool === 'verify-identity') {
       const response = raw.response || {};
@@ -218,12 +224,13 @@ export async function browserToolBoundary(c: any, next: any) {
     if (tool === 'schedule-callback') {
       const fail=async(payload:any,status:number)=>{const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});const result={success:false,...payload,clock:servicingClock(phone?.timezoneIana||'UTC'),instruction:'Use the exact error and current clock. Do not guess a different cause or ask for another preferred time when the submitted date was wrong. Look up available slots and retry the correct agreed time.'};await db.update(conversationSessions).set({toolInvocations:sql`${conversationSessions.toolInvocations} || ${JSON.stringify([{name:tool,args:raw,result,timestamp:new Date().toISOString()}])}::jsonb`}).where(eq(conversationSessions.id,session.id));return c.json(result,status);};
       const due = new Date(raw.scheduledDatetime || raw.datetime || raw.scheduledTime);
-      const zone = raw.timezone;
+      let zone = raw.timezone;
       try { new Intl.DateTimeFormat('en', { timeZone: zone }).format(); } catch { return fail({ error: 'Valid IANA timezone required' }, 400); }
       if (!zone || !Number.isFinite(due.getTime()) || !/([zZ]|[+-]\d{2}:\d{2})$/.test(raw.scheduledDatetime || raw.datetime || raw.scheduledTime || '')) return fail({ error: 'A valid offset-aware datetime and timezone are required' }, 400);
       const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});
       const camp=session.campaignId?await db.query.campaigns.findFirst({where:(p,{eq})=>eq(p.id,session.campaignId!)}):null;
-      if(!phone||zone!==phone.timezoneIana)return fail({code:'TIMEZONE_MISMATCH',message:'Use the borrower timezone.'},400);
+      if(!phone||!sameCallbackTimezone(zone,phone.timezoneIana||''))return fail({code:'TIMEZONE_MISMATCH',message:'Use the borrower timezone.'},400);
+      zone=phone.timezoneIana!;
       if(due<=new Date())return fail({code:'CALLBACK_IN_PAST',message:'The submitted callback date is in the past. Resolve the agreed time using the current clock or get_specialist_availability; do not claim the requested time is unavailable.'},400);
       if(calendarDays(localDate(new Date(),zone),localDate(due,zone))>(camp?.callbackHorizonDays??7))return fail({code:'CALLBACK_BEYOND_HORIZON',message:'The submitted date exceeds the callback horizon.'},400);
       const check=await evaluateContact(session.loanId!,session.campaignId||undefined,phone.id,'browser',due);
@@ -234,6 +241,7 @@ export async function browserToolBoundary(c: any, next: any) {
       await tx.execute(sql`SELECT id FROM conversation_sessions WHERE id=${session.id} FOR UPDATE`);
       const existing=await tx.query.callbacks.findFirst({where:(c,{and,eq})=>and(eq(c.conversationSessionId,session.id),eq(c.callbackScheduledDatetime,due),eq(c.status,'scheduled'))});
       if(existing)return existing;
+      await cancelSessionCallbacks(tx,session.id,'vapi_provider_assistant','Borrower replaced the earlier callback time.');
       const specialist=raw.specialist===true||identity.paymentDiscussionStopped===true?await reserveSpecialist(tx,session,due):null;
       const [cb] = await tx.insert(callbacks).values({ assignedContactId:specialist?.contactId||null,conversationSessionId:session.id,loanId: session.loanId, phoneNumberId: session.phoneNumberId, sourceType:specialist?'SPECIALIST_CALLBACK':'BORROWER_REQUEST_FROM_BROWSER', callbackRequestedAt: new Date(), callbackScheduledDatetime: due, callbackTimezoneIana: zone, humanReadableNote: sanitizeText(raw.note || 'Borrower requested callback in browser conversation') }).returning();
       await tx.insert(scheduledJobs).values({ callbackId:cb.id, loanId: session.loanId, campaignId: session.campaignId, phoneNumberId: session.phoneNumberId, jobType:specialist?'SPECIALIST_CALLBACK':'BORROWER_CALLBACK',status:specialist?'awaiting_staff':'scheduled', dueAtUtc: due, originalTimezoneIana: zone, scheduledBy: 'browser_borrower', notes: `Callback ${cb.id}` });

@@ -12,6 +12,7 @@ import {localDate} from '../../src/domain/accounts/ServicingClock';
 import {refreshServicingDates} from '../../src/domain/accounts/ServicingClockService';
 import {authorizedTelephoneContact} from '../../src/domain/accounts/AuthorizedTelephone';
 import twilio from 'twilio';
+const callbackTime=(hour:number)=>{const at=new Date(Date.now()+2*86400000);at.setUTCHours(hour-5,30,0,0);return at.toISOString();};
 let loan:any,phone:any,person:any,camp:any,recipient:any,settings:any,old:any,slotStaff:any;
 const request=(path:string,method='GET',body?:any)=>app.request(new Request(`http://localhost/api/v1${path}`,{method,headers:{'Content-Type':'application/json','x-vapi-secret':config.VAPI_WEBHOOK_SECRET},body:body===undefined?undefined:JSON.stringify(body)}));
 const makeSession=async(context:any={browserNameVerified:true,recordingConsent:true})=>(await db.insert(conversationSessions).values({sessionId:`BROWSER-LIFECYCLE-${crypto.randomUUID()}`,loanId:loan.id,borrowerId:person.id,phoneNumberId:phone.id,campaignId:camp.id,sourceProvenance:'browser_account_test',participantContext:context}).returning())[0];
@@ -143,4 +144,29 @@ test('tomorrow at 2pm is booked even when live browser transfer is unavailable, 
  const again=await tool(session,'schedule-callback',args);expect(again.callbackId).toBe(booked.callbackId);
  const stored=await db.query.callbacks.findMany({where:(c,{eq})=>eq(c.conversationSessionId,session.id)});expect(stored.length).toBe(1);expect(stored[0].assignedContactId).toBe(slotStaff.id);
  expect((await tool(session,'log-disposition',{disposition:'RPC_CALLBACK_REQUESTED',structuredOutcome:{callbackScheduled:true}})).success).toBe(true);
+});
+
+test('changing a callback replaces only this conversation appointment; cancellation clears pending work',async()=>{
+ const s=await makeSession(),other=await makeSession();
+ const first=await tool(s,'schedule-callback',{scheduledDatetime:callbackTime(12),timezone:'Asia/Calcutta'});expect(first.success).toBe(true);
+ const independent=await tool(other,'schedule-callback',{scheduledDatetime:callbackTime(12),timezone:'Asia/Kolkata'});expect(independent.success).toBe(true);
+ const changed=await tool(s,'schedule-callback',{scheduledDatetime:callbackTime(13),timezone:'Asia/Kolkata'});expect(changed.success).toBe(true);expect(changed.callbackId).not.toBe(first.callbackId);
+ const rows=await db.query.callbacks.findMany({where:(c,{eq})=>eq(c.conversationSessionId,s.id)});expect(rows.filter(r=>r.status==='scheduled').length).toBe(1);expect(rows.find(r=>r.id===first.callbackId)?.status).toBe('cancelled');
+ expect((await tool(s,'cancel-callback',{confirmed:false})).success).toBe(false);
+ expect((await tool(s,'cancel-callback',{confirmed:true})).success).toBe(true);expect((await tool(s,'cancel-callback',{confirmed:true})).cancelledCallbackIds).toEqual([]);
+ expect((await db.query.scheduledJobs.findMany({where:(j,{eq})=>eq(j.callbackId,changed.callbackId)})).every(j=>j.status==='cancelled')).toBe(true);
+ expect((await db.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,independent.callbackId)}))?.status).toBe('scheduled');
+});
+test('failed specialist rescheduling keeps the old booking and callback intact',async()=>{
+ const s=await makeSession(),blocker=await makeSession();const first=await tool(s,'schedule-callback',{scheduledDatetime:callbackTime(15),timezone:'Asia/Kolkata',specialist:true});expect(first.success).toBe(true);
+ const contacts=await db.query.qaEscalationRecipients.findMany();
+ for(const contact of contacts.filter(c=>c.isActive&&c.handoffEnabled))await db.execute(sql`INSERT INTO specialist_bookings(contact_id,conversation_session_id,starts_at,ends_at) VALUES(${contact.id},${blocker.id},${callbackTime(16)},${new Date(Date.parse(callbackTime(16))+900000).toISOString()})`);
+ try{const changed=await tool(s,'schedule-callback',{scheduledDatetime:callbackTime(16),timezone:'Asia/Kolkata',specialist:true});expect(changed.success).toBe(false);expect((await db.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,first.callbackId)}))?.status).toBe('scheduled');expect((await db.execute(sql`SELECT status FROM specialist_bookings WHERE callback_id=${first.callbackId}`)).every(r=>r.status==='reserved')).toBe(true);}
+ finally{await db.execute(sql`DELETE FROM specialist_bookings WHERE conversation_session_id=${blocker.id}`);}
+});
+test('an already running callback cannot be cancelled or silently replaced',async()=>{
+ const s=await makeSession();const first=await tool(s,'schedule-callback',{scheduledDatetime:callbackTime(17),timezone:'Asia/Kolkata'});expect(first.success).toBe(true);
+ await db.update(scheduledJobs).set({status:'running'}).where(eq(scheduledJobs.callbackId,first.callbackId));
+ expect((await tool(s,'cancel-callback',{confirmed:true})).success).toBe(false);expect((await tool(s,'schedule-callback',{scheduledDatetime:callbackTime(18),timezone:'Asia/Kolkata'})).success).toBe(false);
+ expect((await db.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,first.callbackId)}))?.status).toBe('scheduled');
 });

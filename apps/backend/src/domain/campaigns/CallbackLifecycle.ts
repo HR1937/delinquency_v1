@@ -13,6 +13,24 @@ export function callbackTimezone(value:unknown) {
   try{new Intl.DateTimeFormat('en',{timeZone:value}).format();}catch{throw new CallbackInputError('A valid IANA timezone is required.');}
   return value;
 }
+export function sameCallbackTimezone(a:string,b:string){
+ const alias=(s:string)=>s==='Asia/Calcutta'?'Asia/Kolkata':s;
+ try{return alias(new Intl.DateTimeFormat('en',{timeZone:alias(a)}).resolvedOptions().timeZone)===alias(new Intl.DateTimeFormat('en',{timeZone:alias(b)}).resolvedOptions().timeZone);}catch{return false;}
+}
+/** Called under the conversation lock; cancellation and replacement share the same transaction. */
+export async function cancelSessionCallbacks(tx:any,sessionId:string,actor:string,reason:string){
+ const pending=await tx.execute(sql`SELECT * FROM callbacks WHERE conversation_session_id=${sessionId} AND status='scheduled' FOR UPDATE`);
+ for(const cb of pending){
+  const jobs=await tx.execute(sql`SELECT id,status FROM scheduled_jobs WHERE callback_id=${cb.id} FOR UPDATE`);
+  if(jobs.some((j:any)=>['running','dispatched','provider_accepted','dispatch_requested','dispatch_unconfirmed'].includes(j.status)))throw new CallbackInputError('The callback is already being dispatched; its provider state must be checked before changing it.',409);
+  await tx.execute(sql`UPDATE callbacks SET status='cancelled' WHERE id=${cb.id}`);
+  await tx.execute(sql`UPDATE scheduled_jobs SET status='cancelled',claimed_at=NULL,lease_expires_at=NULL,claimed_by_worker=NULL,updated_at=now() WHERE callback_id=${cb.id} AND status IN ('scheduled','claimed','awaiting_staff','blocked_at_execution','dispatch_blocked_phase3','dispatch_blocked_phase4')`);
+  await tx.execute(sql`UPDATE specialist_bookings SET status='cancelled' WHERE callback_id=${cb.id} AND status='reserved'`);
+  await tx.insert(stateChangeLog).values({loanId:cb.loan_id,fieldName:'callback_cancelled',previousValue:{callbackId:cb.id,due:cb.callback_scheduled_datetime,status:cb.status},newValue:{callbackId:cb.id,status:'cancelled'},reason,changedBy:actor});
+ }
+ if(pending.length)await tx.execute(sql`UPDATE human_escalations SET status='resolved',resolved_at=now(),updated_at=now() WHERE conversation_session_id=${sessionId} AND reason='SCHEDULED_SPECIALIST_CALLBACK' AND status NOT IN ('closed','resolved')`);
+ return pending.map((cb:any)=>cb.id);
+}
 export async function updateCallback(id:string, body:Record<string,any>, actor:string) {
   if(!/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(id))throw new CallbackInputError('Invalid callback identifier.');
   if(body.status!==undefined&&!['scheduled','completed','cancelled'].includes(body.status))throw new CallbackInputError('Invalid callback status.');
