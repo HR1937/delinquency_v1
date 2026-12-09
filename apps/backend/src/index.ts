@@ -1,5 +1,6 @@
 import {remoteConsoleOrigins} from './utils/remoteConsole';
 import {providerNameUtterance,providerNameTurnKey} from './domain/accounts/BrowserNameVerification';
+import {toolFailureDecision,recordToolFailure,guardsToolFailure} from './providers/vapi/ToolFailureRecovery';
 import {deliverServicingFile,readServicingReceipt} from './domain/servicing/FileServicingAdapter';
 import twilio from 'twilio';
 import {reconcileSmsDelivery} from './domain/servicing/SmsDelivery';
@@ -4270,6 +4271,8 @@ app.post('/api/v1/webhooks/browser/:sessionId/:token', async (c) => {
   if(message.type==='status-update'&&message.status==='in-progress')await db.update(conversationSessions).set({sessionStatus:'connected'}).where(eq(conversationSessions.id,session.id));
   if (message.type === 'tool-calls') {
     const results = [];
+    let recovery=(session.participantContext as any)?.toolFailureRecovery||{};
+    const turn=providerNameTurnKey(message);
     for (const tool of message.toolCallList || []) {
       const name = tool.function?.name;
       const path = browserToolNames[name];
@@ -4282,8 +4285,20 @@ app.post('/api/v1/webhooks/browser/:sessionId/:token', async (c) => {
       }
       let args = tool.function?.arguments || {};
       if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = {}; } }
+      const decision=toolFailureDecision(recovery,path,args,turn);
+      if(decision.blocked){
+        const result=decision.result;
+        await db.update(providerWebhookEvents).set({rawPayload:{result},processedAt:new Date()}).where(eq(providerWebhookEvents.id,claim.id));
+        await db.update(conversationSessions).set({toolInvocations:sql`${conversationSessions.toolInvocations} || ${JSON.stringify([{name:path,args:{blockedRepeatedFailure:true},result,timestamp:new Date().toISOString()}])}::jsonb`}).where(eq(conversationSessions.id,session.id));
+        results.push({toolCallId:tool.id,result:JSON.stringify(result)});continue;
+      }
       const response = await app.request(new Request(`http://localhost/api/v1/tools/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-vapi-secret': config.VAPI_WEBHOOK_SECRET }, body: JSON.stringify({ ...args, callAttemptId: id, loanId: session.loanId,...(path==='verify-identity'?{providerNameUtterance:providerNameUtterance(message),providerNameTurnKey:providerNameTurnKey(message)}:{}) }) }));
       const result = await response.json();
+      if(turn&&guardsToolFailure(path)&&(!response.ok||result.success===false))recovery=await db.transaction(async tx=>{
+        const fresh=(await tx.execute(sql`SELECT participant_context FROM conversation_sessions WHERE id=${session.id} FOR UPDATE`))[0] as any;
+        const next=recordToolFailure(fresh?.participant_context?.toolFailureRecovery||{},path,args,turn);
+        await tx.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||${JSON.stringify({toolFailureRecovery:next})}::jsonb`}).where(eq(conversationSessions.id,session.id));return next;
+      });
       await db.update(providerWebhookEvents).set({ rawPayload: { result }, processedAt: new Date() }).where(eq(providerWebhookEvents.id, claim.id));
       results.push({ toolCallId: tool.id, result: JSON.stringify(result) });
     }

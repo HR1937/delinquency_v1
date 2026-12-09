@@ -60,6 +60,17 @@ test('concurrent one-part clarifications preserve each other and do not erase au
  await Promise.all([tool(s,'verify-identity',{method:'name',response:{firstName:'Hetvi',recordingConsent:true}}),tool(s,'verify-identity',{method:'name',response:{lastName:'Purohit'}})]);
  const saved=await db.query.conversationSessions.findFirst({where:(r,{eq})=>eq(r.id,s.id)});expect((saved?.participantContext as any).browserNameVerified).toBe(true);expect((saved?.participantContext as any).browserAudioReadyAt).toBeTruthy();
 });
+test('a new tool ID cannot repeat a failed callback on the same user turn; a new user reply unlocks recovery',async()=>{
+ const s=await makeSession({browserNameVerified:true,recordingConsent:true});
+ const invoke=async(time:number)=>{
+  const id=crypto.randomUUID();identityWebhookIds.push(`browser:${s.sessionId}:tool:${id}`);
+  const message={type:'tool-calls',call:{type:'webCall'},artifact:{messages:[{role:'user',time,message:'Tomorrow at noon.'}]},toolCallList:[{id,function:{name:'schedule_callback',arguments:JSON.stringify({scheduledDatetime:'2020-01-01T12:00:00+05:30',timezone:'Asia/Kolkata'})}}]};
+  const response=await request(`/webhooks/browser/${s.sessionId}/${signBrowserSession(s.sessionId)}`,'POST',{message});return JSON.parse((await response.json()).results[0].result);
+ };
+ expect((await invoke(1)).code).toBe('CALLBACK_IN_PAST');
+ const duplicate=await invoke(1);expect(duplicate.error).toBe('AWAIT_NEW_CALLER_INPUT');expect(duplicate.retryAllowed).toBe(false);
+ expect((await invoke(2)).code).toBe('CALLBACK_IN_PAST');
+});
 test('the actual Vapi hang-up capability is attached with a single goodbye',()=>{
  const end=browserTools('https://example.invalid/callback').filter(t=>t.type==='endCall');
  expect(end.length).toBe(1);expect(end[0].function.name).toBe('endCall');expect(end[0].messages[0].content).toContain('Goodbye');
