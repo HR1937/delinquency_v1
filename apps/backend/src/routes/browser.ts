@@ -1,7 +1,7 @@
 import {humanAudioMode} from '../domain/escalation/HumanHandoff';
 import {cancelSessionCallbacks,sameCallbackTimezone} from '../domain/campaigns/CallbackLifecycle';
 import {browserBridgeConfigured} from '../domain/escalation/BrowserVoiceBridge';
-import {startHumanHandoff,reserveSpecialist,latestHandoff,escalationPriority,cancelPendingHandoff,servicingClock,specialistAvailability} from '../domain/escalation/HumanHandoff';
+import {startHumanHandoff,reserveSpecialist,latestHandoff,escalationPriority,cancelPendingHandoff,servicingClock,specialistAvailability,cancelHandoff} from '../domain/escalation/HumanHandoff';
 import {sendPaymentInformationLink} from '../domain/servicing/PaymentLinks';
 import {checkC7CallingWindow} from '../domain/eligibility/PreDialChecks';
 import {callbackInstant,callbackTimezone} from '../domain/campaigns/CallbackLifecycle';
@@ -188,13 +188,13 @@ export async function browserToolBoundary(c: any, next: any) {
       await db.insert(stateChangeLog).values({loanId:session.loanId,sessionId:session.sessionId,fieldName:'browser_practice_identity_checked',newValue:{verified:result.verified,method:'browser_test_name_only',recordingConsent:result.recordingConsent,attempt:result.nameVerificationAttempts,nextAction:result.nextAction},changedBy:'vapi_provider'});
       return c.json({success:true,execution:'evaluated',verificationLevel:'browser_test_name_only',...result});
     }
-    if(browserPractice&&!identity.browserNameVerified&&!['verify-identity','flag-compliance-event','transfer-to-agent','cancel-callback'].includes(tool)&&!(tool==='log-disposition'&&String(raw.disposition||raw.structuredOutcome?.disposition||'').startsWith('NO_RPC_'))){
+    if(browserPractice&&!identity.browserNameVerified&&!['verify-identity','flag-compliance-event','transfer-to-agent','cancel-callback','cancel-handoff'].includes(tool)&&!(tool==='log-disposition'&&String(raw.disposition||raw.structuredOutcome?.disposition||'').startsWith('NO_RPC_'))){
       return c.json({success:false,execution:'rejected',error:'BROWSER_IDENTITY_REQUIRED',message:'Ask for the full name and recording permission, then use verify_identity. Do not disclose account details.'});
     }
     if(tool==='prepare-closing'){
       const transfer=await latestHandoff(session.id);if(transfer&&['reserved','retry_pending','ringing','accepted','connecting','connected','unconfirmed'].includes(transfer.status))return c.json({success:false,message:'A human connection is in progress. Do not close or claim it has connected; wait for confirmed status.'});
       if(!session.structuredDisposition)return c.json({success:false,message:'Save the actual disposition before closing.'});
-      await db.update(conversationSessions).set({participantContext:{...identity,closingArmedAt:new Date().toISOString()}}).where(eq(conversationSessions.id,session.id));
+      await db.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||${JSON.stringify({closingArmedAt:new Date().toISOString()})}::jsonb`}).where(eq(conversationSessions.id,session.id));
       result={success:true,closingArmed:true,message:'Say one final wrap-up now, then remain silent. A new reply cancels the five-second silence closing.'};
     }
     if(tool==='save-contact-restriction'){
@@ -254,6 +254,11 @@ export async function browserToolBoundary(c: any, next: any) {
     if (tool === 'transfer-to-agent') {
       try{result=await startHumanHandoff(session.id,raw.reason||'HUMAN_REQUESTED',sanitizeText(raw.notes||'Live representative requested'),undefined,raw.phoneBridgeConsent===true);}
       catch(error){result={success:false,message:(error as Error).message,liveTransferStatus:'NOT_CONNECTED'};}
+    }
+    if(tool==='cancel-handoff'){
+      if(raw.confirmed!==true)return c.json({success:false,message:'An explicit request to cancel the human connection is required.'},400);
+      const row=await latestHandoff(session.id);if(row)await cancelHandoff(row);
+      result={success:true,message:'Pending human connection cancelled or already ended. Protected hardship/compliance handling still applies. Do not promise a new transfer from this cancelled request.'};
     }
     if (tool === 'flag-compliance-event') {
       await db.insert(complianceEvents).values({ loanId: session.loanId, eventType: raw.eventType || 'REVIEW_REQUIRED', details: sanitizePayload({ sessionId: ref, notes: raw.notes }) });

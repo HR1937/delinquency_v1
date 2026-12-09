@@ -35,6 +35,8 @@ export const humanAudioMode=(session:any):'browser'|'phone'=>session.transportTy
 export async function startHumanHandoff(sessionId:string,reason:string,notes:string,clientOverride?:any,phoneBridgeConsent=false){
  const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,sessionId)});
  if(!session?.loanId||!session.phoneNumberId||session.endedAt)throw new Error('An active account conversation is required.');
+ // Protected handling survives unavailable or cancelled routing; an ordinary human request is not hardship.
+ if(/HARDSHIP|LOSS_MITIGATION|SAFETY|DISPUTE|LEGAL|ATTORNEY|SCRA|DECEASED/i.test(reason))await db.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||'{"paymentDiscussionStopped":true}'::jsonb`}).where(eq(conversationSessions.id,session.id));
  const existing=await latestHandoff(session.id);if(existing)return {success:!['failed','unavailable','cancelled','declined','unconfirmed'].includes(existing.status),...handoffView(existing),message:'Existing transfer request retained; no duplicate staff call was made.'};
  const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});if(!phone)throw new Error('Conversation contact missing.');
  if(!config.TWILIO_VOICE_NUMBER||!config.TWILIO_ACCOUNT_SID||!config.TWILIO_AUTH_TOKEN)throw new Error('Telephone integration is not configured.');
@@ -68,7 +70,7 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
    if(busy.length)continue;
    const rows=await tx.execute(sql`INSERT INTO human_handoffs(conversation_session_id,escalation_id,contact_id,borrower_call_sid,attempted_contact_ids) VALUES(${session.id},${review.id},${contact.id},${borrowerCallSid},${JSON.stringify([contact.id])}::jsonb) RETURNING *`);
    await tx.update(humanEscalations).set({assignedContactId:contact.id,assignedTo:contact.displayName}).where(eq(humanEscalations.id,review.id));
-   await tx.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||'{"paymentDiscussionStopped":true}'::jsonb`}).where(eq(conversationSessions.id,session.id));
+   await tx.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||'{"humanHandoffPending":true}'::jsonb`}).where(eq(conversationSessions.id,session.id));
    return {row:rows[0],contact};
   }
   return {unavailable:true,reviewId:review.id};
@@ -93,6 +95,7 @@ export function conferenceXml(id:string,role:'staff'|'borrower'){
 export async function cancelHandoff(row:any,clientOverride?:any,endConversation=false){
  if(!row||['completed','cancelled','failed','declined','unavailable'].includes(row.status))return;
  await db.execute(sql`UPDATE human_handoffs SET status='cancelled',updated_at=now() WHERE id=${row.id}`);
+ await db.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)-'humanHandoffPending'`}).where(eq(conversationSessions.id,row.conversation_session_id));
  const client=clientOverride||handoffClient();
  const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,row.conversation_session_id)});
  const endBorrower=endConversation||session?.transportType!=='PSTN'||['accepted','connecting','connected'].includes(row.status);

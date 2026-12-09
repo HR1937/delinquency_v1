@@ -12,6 +12,9 @@ import {localDate} from '../../src/domain/accounts/ServicingClock';
 import {refreshServicingDates} from '../../src/domain/accounts/ServicingClockService';
 import {authorizedTelephoneContact} from '../../src/domain/accounts/AuthorizedTelephone';
 import twilio from 'twilio';
+import {humanProvider,startHumanHandoff,getHandoff} from '../../src/domain/escalation/HumanHandoff';
+import {TelephoneDestinationPolicy} from '../../src/providers/twilio/TelephoneDestinationPolicy';
+import {closingProviderEvent} from '../../src/providers/vapi/ClosingControl';
 const callbackTime=(hour:number)=>{const at=new Date(Date.now()+2*86400000);at.setUTCHours(hour-5,30,0,0);return at.toISOString();};
 let loan:any,phone:any,person:any,camp:any,recipient:any,settings:any,old:any,slotStaff:any;
 const request=(path:string,method='GET',body?:any)=>app.request(new Request(`http://localhost/api/v1${path}`,{method,headers:{'Content-Type':'application/json','x-vapi-secret':config.VAPI_WEBHOOK_SECRET},body:body===undefined?undefined:JSON.stringify(body)}));
@@ -29,6 +32,7 @@ beforeAll(async()=>{
  await OperationalSettingsService.updateSettings({voiceMode:'BROWSER_TESTING',smsEnabled:true},'isolated_lifecycle_fixture');
 });
 afterAll(async()=>{
+ if(loan)await db.execute(sql`DELETE FROM human_handoffs WHERE conversation_session_id IN (SELECT id FROM conversation_sessions WHERE loan_id=${loan.id})`);
  config.BROWSER_TEST_PARTICIPANT_IDS=old.ids;config.BROWSER_TEST_PARTICIPATION_CONFIRMED_AT=old.at;config.AUTHORIZED_TELEPHONE_PARTICIPANT_IDS=old.tel;
  if(old.sms===undefined)delete process.env.TWILIO_SMS_MODE;else process.env.TWILIO_SMS_MODE=old.sms;
  if(settings)await db.update(operationalSettings).set({voiceMode:settings.voiceMode,smsEnabled:settings.smsEnabled}).where(eq(operationalSettings.id,'default'));
@@ -198,4 +202,27 @@ test('promise dates use the account calendar and paid commitments cannot be sile
 test('provider timeout does not resend an uncertain SMS when the tool is retried',async()=>{
  const s=await makeSession();let calls=0;const params={loanId:loan.id,phoneId:phone.id,sessionId:s.id,consent:true,amount:10,clientMock:{messages:{create:async()=>{calls++;throw new Error('Mocked provider timeout');}}}};
  await expect(sendPaymentInformationLink(params)).rejects.toThrow('unconfirmed');const retry=await sendPaymentInformationLink(params);expect(retry.success).toBe(false);expect(retry.status).toBe('unconfirmed');expect(calls).toBe(1);
+});
+test('cancelling an ordinary handoff restores payment assistance but never removes a hardship restriction',async()=>{
+ const prior={client:humanProvider.client,check:TelephoneDestinationPolicy.check,key:process.env.TWILIO_BROWSER_API_KEY,secret:process.env.TWILIO_BROWSER_API_SECRET,sid:config.TWILIO_ACCOUNT_SID,auth:config.TWILIO_AUTH_TOKEN,number:config.TWILIO_VOICE_NUMBER};let staffCalls=0,messages=0;
+ const calls=Object.assign((_sid:string)=>({update:async()=>({})}),{create:async()=>{staffCalls++;return {sid:'CA'+String(staffCalls).padStart(32,'0')};}});
+ humanProvider.client=()=>({calls} as any);TelephoneDestinationPolicy.check=async()=>({permitted:true,verificationRequired:true,accountType:'Trial',code:'MOCK',message:'No real provider request',checkedAt:new Date().toISOString()});process.env.TWILIO_BROWSER_API_KEY='SK'+'1'.repeat(32);process.env.TWILIO_BROWSER_API_SECRET='fixture';config.TWILIO_ACCOUNT_SID='AC'+'1'.repeat(32);config.TWILIO_AUTH_TOKEN='fixture';config.TWILIO_VOICE_NUMBER='+12025550101';
+ try{
+  const s=await makeSession({browserNameVerified:true,recordingConsent:true,browserAudioReadyAt:new Date().toISOString()});
+  const transfer=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Caller asked to speak to a person');expect(transfer.status).toBe('ringing');
+  expect((await db.query.conversationSessions.findFirst({where:(c,{eq})=>eq(c.id,s.id)}))?.participantContext).not.toHaveProperty('paymentDiscussionStopped',true);
+  const sms={loanId:loan.id,phoneId:phone.id,sessionId:s.id,consent:true,amount:11,clientMock:{messages:{create:async()=>{messages++;return {sid:'SM'+crypto.randomUUID().replace(/-/g,''),status:'queued'};}}}};
+  await expect(sendPaymentInformationLink(sms)).rejects.toThrow('human connection');
+  expect((await tool(s,'cancel-handoff',{confirmed:false})).success).toBe(false);expect((await tool(s,'cancel-handoff',{confirmed:true})).success).toBe(true);expect((await getHandoff(transfer.id!)).status).toBe('cancelled');
+  expect((await sendPaymentInformationLink(sms)).success).toBe(true);expect(messages).toBe(1);
+  const protectedSession=await makeSession();delete process.env.TWILIO_BROWSER_API_KEY;
+  const unavailable=await startHumanHandoff(protectedSession.id,'HARDSHIP','Borrower disclosed loss of income');expect(unavailable.code).toBe('BROWSER_AUDIO_NOT_CONFIGURED');
+  await expect(sendPaymentInformationLink({...sms,sessionId:protectedSession.id})).rejects.toThrow('Hardship');expect(staffCalls).toBe(1);
+ }finally{humanProvider.client=prior.client;TelephoneDestinationPolicy.check=prior.check;if(prior.key===undefined)delete process.env.TWILIO_BROWSER_API_KEY;else process.env.TWILIO_BROWSER_API_KEY=prior.key;if(prior.secret===undefined)delete process.env.TWILIO_BROWSER_API_SECRET;else process.env.TWILIO_BROWSER_API_SECRET=prior.secret;config.TWILIO_ACCOUNT_SID=prior.sid;config.TWILIO_AUTH_TOKEN=prior.auth;config.TWILIO_VOICE_NUMBER=prior.number;}
+});
+test('a provider-side interruption cancels closing while preserving consent and audio choice',async()=>{
+ const s=await makeSession({browserNameVerified:true,recordingConsent:true,humanAudioMode:'phone'});await tool(s,'log-disposition',{disposition:'RPC_NO_RESOLUTION'});await tool(s,'prepare-closing');
+ let saved=await db.query.conversationSessions.findFirst({where:(c,{eq})=>eq(c.id,s.id)});expect((saved?.participantContext as any).closingArmedAt).toBeTruthy();
+ await closingProviderEvent(saved,{type:'speech-update',role:'user',status:'started'});
+ saved=await db.query.conversationSessions.findFirst({where:(c,{eq})=>eq(c.id,s.id)});expect((saved?.participantContext as any).closingArmedAt).toBeUndefined();expect((saved?.participantContext as any).recordingConsent).toBe(true);expect((saved?.participantContext as any).humanAudioMode).toBe('phone');
 });
