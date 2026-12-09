@@ -12,7 +12,7 @@ import {assessBrowserName} from '../../src/domain/accounts/BrowserNameVerificati
 import {unlink} from 'node:fs/promises';
 import path from 'node:path';
 const request=(url:string,method='GET',body?:unknown,headers:Record<string,string>={})=>app.request(new Request(`http://localhost/api/v1${url}`,{method,headers:{'Content-Type':'application/json',...headers},body:body===undefined?undefined:JSON.stringify(body)}));
-let loan:any,person:any,phone:any;const sessions:any[]=[],files=new Set<string>();
+let loan:any,person:any,phone:any;const sessions:any[]=[],files=new Set<string>(),identityWebhookIds:string[]=[];
 const makeSession=async(context:any={})=>{const [s]=await db.insert(conversationSessions).values({sessionId:`BROWSER-MORNING-${crypto.randomUUID()}`,loanId:loan.id,borrowerId:person.id,phoneNumberId:phone.id,sourceProvenance:'browser_account_test',participantContext:context}).returning();sessions.push(s);return s;};
 const tool=async(s:any,name:string,body:any={})=>(await request(`/tools/${name}`,'POST',{callAttemptId:s.sessionId,...body},{'x-vapi-secret':config.VAPI_WEBHOOK_SECRET})).json();
 beforeAll(async()=>{
@@ -22,6 +22,7 @@ beforeAll(async()=>{
  [phone]=await db.insert(phoneNumbers).values({loanId:loan.id,borrowerId:person.id,phoneE164:'+12025550198',isActive:true,isPrimary:true,isVerified:false,timezoneIana:'Asia/Kolkata'}).returning();
 });
 afterAll(async()=>{
+ if(identityWebhookIds.length)await db.delete(providerWebhookEvents).where(inArray(providerWebhookEvents.externalId,identityWebhookIds));
  if(sessions.length)await db.delete(providerWebhookEvents).where(inArray(providerWebhookEvents.externalId,sessions.map(s=>`browser:${s.sessionId}:end-of-call-report`)));
  if(loan){for(const table of [servicingOutbox,stateChangeLog,conversationSessions,phoneNumbers,borrowers] as const)await db.delete(table).where(eq((table as any).loanId,loan.id));await db.delete(loans).where(eq(loans.id,loan.id));}
  for(const file of files){if(!path.resolve(file).startsWith(path.resolve(servicingLedgerRoot)+path.sep))throw new Error('Unexpected fixture receipt path');await unlink(file).catch(()=>{});}
@@ -40,6 +41,24 @@ test('permission alone cannot invent a name and a partial or similar name never 
  expect(assessBrowserName('Hetvi Purohit',{recordingConsent:true}).nextAction).toBe('ask_name');
  for(const fullName of ['Hetvi','Hithvi Purohit','Hetvi Patel','Other Person'])expect(assessBrowserName('Hetvi Purohit',{fullName,recordingConsent:true}).verified).toBe(false);
  expect(assessBrowserName('Hetvi Purohit',{fullName:'H-E-T-V-I P-U-R-O-H-I-T',recordingConsent:true}).verified).toBe(true);
+});
+
+test('signed provider replay uses the final H-E-T-V-I correction even when the LLM submits JTVI',async()=>{
+ const s=await makeSession({humanAudioMode:'phone',humanPhoneConsent:true});
+ const initial=await tool(s,'verify-identity',{method:'name',response:{fullName:'Hetvi',recordingConsent:true}});expect(initial.nextAction).toBe('ask_last_name');expect(initial.nameVerificationAttempts).toBe(0);
+ const id=`identity-${crypto.randomUUID()}`;identityWebhookIds.push(`browser:${s.sessionId}:tool:${id}`);
+ const message={type:'tool-calls',call:{type:'webCall'},artifact:{messages:[{role:'user',message:'JTVI, P-U-R-O-H-I-T. H-E-T-V-I, P-U-R-O-H-I-T.'}]},toolCallList:[{id,function:{name:'verify_identity',arguments:JSON.stringify({method:'name',response:{spelledFirstName:'JTVI',spelledLastName:'PUROHIT'}})}}]};
+ const callback=`/webhooks/browser/${s.sessionId}/${signBrowserSession(s.sessionId)}`;
+ const response=await request(callback,'POST',{message});expect(response.status).toBe(200);const result=JSON.parse((await response.json()).results[0].result);
+ expect(result.verified).toBe(true);expect(result.usedProviderSpellingCorrection).toBe(true);expect(result.recordingConsent).toBe(true);
+ const saved=await db.query.conversationSessions.findFirst({where:(r,{eq})=>eq(r.id,s.id)});expect((saved?.participantContext as any).humanAudioMode).toBe('phone');
+ const duplicate=await request(callback,'POST',{message});expect(JSON.parse((await duplicate.json()).results[0].result).verified).toBe(true);
+ expect((await tool(s,'get-borrower-context')).success).toBe(true);
+});
+test('concurrent one-part clarifications preserve each other and do not erase audio settings',async()=>{
+ const s=await makeSession({humanAudioMode:'browser',browserAudioReadyAt:new Date().toISOString()});
+ await Promise.all([tool(s,'verify-identity',{method:'name',response:{firstName:'Hetvi',recordingConsent:true}}),tool(s,'verify-identity',{method:'name',response:{lastName:'Purohit'}})]);
+ const saved=await db.query.conversationSessions.findFirst({where:(r,{eq})=>eq(r.id,s.id)});expect((saved?.participantContext as any).browserNameVerified).toBe(true);expect((saved?.participantContext as any).browserAudioReadyAt).toBeTruthy();
 });
 test('the actual Vapi hang-up capability is attached with a single goodbye',()=>{
  const end=browserTools('https://example.invalid/callback').filter(t=>t.type==='endCall');

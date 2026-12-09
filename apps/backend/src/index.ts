@@ -1,4 +1,5 @@
 import {remoteConsoleOrigins} from './utils/remoteConsole';
+import {providerNameUtterance} from './domain/accounts/BrowserNameVerification';
 import {deliverServicingFile,readServicingReceipt} from './domain/servicing/FileServicingAdapter';
 import twilio from 'twilio';
 import {reconcileSmsDelivery} from './domain/servicing/SmsDelivery';
@@ -168,7 +169,7 @@ app.use('/api/v1/qa/*', async (c, next) => {
 });
 
 // Health Check
-app.get('/health', (c) => c.json({ status: 'ok', timestamp: new Date().toISOString() }));
+app.get('/health', (c) => c.json({ status: 'ok', timestamp: new Date().toISOString(),revision:process.env.RENDER_GIT_COMMIT||null }));
 
 // â”€â”€â”€ OPERATOR AUTHENTICATION (RETIRED FOR STAKEHOLDER CONSOLE) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.post('/api/v1/auth/login', async (c) => {
@@ -4281,7 +4282,7 @@ app.post('/api/v1/webhooks/browser/:sessionId/:token', async (c) => {
       }
       let args = tool.function?.arguments || {};
       if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = {}; } }
-      const response = await app.request(new Request(`http://localhost/api/v1/tools/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-vapi-secret': config.VAPI_WEBHOOK_SECRET }, body: JSON.stringify({ ...args, callAttemptId: id, loanId: session.loanId }) }));
+      const response = await app.request(new Request(`http://localhost/api/v1/tools/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-vapi-secret': config.VAPI_WEBHOOK_SECRET }, body: JSON.stringify({ ...args, callAttemptId: id, loanId: session.loanId,...(path==='verify-identity'?{providerNameUtterance:providerNameUtterance(message)}:{}) }) }));
       const result = await response.json();
       await db.update(providerWebhookEvents).set({ rawPayload: { result }, processedAt: new Date() }).where(eq(providerWebhookEvents.id, claim.id));
       results.push({ toolCallId: tool.id, result: JSON.stringify(result) });

@@ -29,6 +29,16 @@ Updated 8 December 2026. The original Requirements Spec is authoritative; diagra
 
 Evidence is in DIAGRAM_REVIEW_AND_COVERAGE.md and RESUMPTION_PROGRESS_2026-11-26.md. Later entries supersede earlier claims about keeping Vapi muted/connected through human audio. Do not call that a free pause.
 
+## 9 December — correcting premature identity rejection
+
+The 12:29 IST call log confirms the user supplied the final H-E-T-V-I / P-U-R-O-H-I-T correction before the model called verify_identity with stale JTVI / PUROHIT arguments. The backend still requested spelling, but the canonical prompt had a conflicting two-attempt stopping rule. The earlier backend also counted a correct first-name-only reply as a mismatch and discarded previously confirmed name components on consent-only follow-ups.
+
+The name-only flow now retains confirmed name components and consent, asks only for missing/unconfirmed parts, and counts only two **distinct complete mismatching submissions**. Partial matching names, duplicate checks and consent turns do not consume that limit. Corrections can still succeed after a previous terminal result. This remains the owner-authorized temporary name-only check, not strong production authentication or internal phone verification. Different names/phonetic approximations cannot authorize account disclosure.
+
+Signed provider tool-call context supplies the latest user transcript independently of model arguments. A clear final letter-spelled correction can replace stale extracted fields; arbitrary prose is left to structured extraction and clarification. No expected name is selected from alternatives merely because it is closest. Clear provider-transcript recording refusals and wrong-person statements override an erroneous positive model argument. Formatting, letter names and phonetic alphabet spelling are supported. Session locking and JSON merges retain concurrent name updates and audio preferences.
+
+Saved canonical prompt and per-call policy now share those rules. Verification has a brief request-start acknowledgement; spelling requests have a provider-accepted two-second endpointing rule, subject to transcriber turn-detection behavior. The Vapi model and voice were unchanged. No paid calls were placed, the historical failed session was not rewritten, and actual future speech recognition is not guaranteed by deterministic replay coverage.
+
 ## 9 December 2026 — helper briefing and roster
 
 - Browser borrower audio can connect to a helper's real telephone through the existing SDK bridge; a matching account/helper number is allowed because the borrower is not using that telephone. PSTN routing still excludes the borrower's occupied number. No two-phone fallback was introduced.
