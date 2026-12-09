@@ -1,6 +1,7 @@
 import {test,expect} from 'bun:test';
 import {assessBrowserName,decodeSpelling,providerNameUtterance,providerNameTurnKey} from '../../src/domain/accounts/BrowserNameVerification';
 import {browserPracticePolicy,identitySpeakingPlan} from '../../src/providers/vapi/BrowserCallPolicy';
+import {browserTools} from '../../src/providers/vapi/BrowserTools';
 const expected={firstName:'Hetvi',lastName:'Purohit'};
 const advance=(result:any)=>({nameCheckState:result.nameCheckState,nameVerificationAttempts:result.nameVerificationAttempts,recordingConsent:result.recordingConsent,recordingConsentDeclined:result.recordingConsentDeclined,browserNameVerified:result.verified});
 test('partial names ask only for missing parts and do not count as failures',()=>{
@@ -106,4 +107,9 @@ test('spelled letters split across acknowledgements assemble as one surname and 
 test('the previous exact-attempt prompt clause is removed rather than left in conflict with the new policy',()=>{
  const old='The backend counts at most two distinct complete mismatching name submissions. Partial names, consent-only follow-ups and duplicate checks are clarification, not failed attempts. Follow nextAction exactly: verified false with canRetry true is NOT a final rejection. A volunteered corrected spelling must be evaluated before ending. Never invent additional verification questions.';
  expect(browserPracticePolicy({messages:[{role:'system',content:old}]}).modelMessages[0].content).not.toContain(old);
+});
+test('verification cannot automatically interrupt letters with a request-start acknowledgement',()=>{
+ const tools=browserTools('https://example.invalid/callback');
+ expect(tools.find(t=>t.function.name==='verify_identity')?.messages).toEqual([]);
+ expect(tools.find(t=>t.function.name==='send_payment_link')?.messages[0].content).toContain('preparing your link');
 });
