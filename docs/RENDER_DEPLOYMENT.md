@@ -66,13 +66,13 @@ If the final hostname is assigned only after initial creation, update both publi
 
 ## Vercel settings
 
-Existing project: https://delinquency-frontend.vercel.app, Root Directory apps/frontend, Vite preset, Build `bun run build`, Output `dist`. Keep the working install settings. Add this environment variable to Production (and Preview only if desired):
+Existing project: https://delinquency-frontend.vercel.app, Root Directory apps/frontend, Vite preset, Build `bun run build`, Output `dist`. Keep the working install settings. The production fallback is now https://delinquency-backend.onrender.com. No Vercel variable is required for that current host. To override it or move hosts, add this variable to Production (and Preview only if desired):
 
 ```dotenv
 VITE_API_BASE_URL=https://YOUR-BACKEND.onrender.com
 ```
 
-Redeploy Vercel after setting/changing it: Vite embeds it at build time. This is the only required frontend environment variable. Do not upload backend .env or any database/private provider/browser-signing secret to Vercel. Without VITE_API_BASE_URL the frontend uses same-origin /api; the Vercel static app has no backend there. VITE_BACKEND_TARGET is only for the local development proxy and is not a substitute.
+Redeploy Vercel after setting/changing it: Vite embeds it at build time. This is the only frontend environment variable used for an API-origin override. Do not upload backend .env or any database/private provider/browser-signing secret to Vercel. Without VITE_API_BASE_URL, production uses the known Render backend and local development uses the Vite same-origin proxy. This fallback was added after the hosted app was found requesting nonexistent Vercel /api routes on 9 December. VITE_BACKEND_TARGET is only for the local development proxy and is not a substitute.
 
 ## Provider URLs after Render is live
 
