@@ -54,3 +54,5 @@ Transfer root `.env` privately. Root `.env.test` is optional and laptop-specific
 Current evidence and remaining work: [project progress](docs/RESUMPTION_PROGRESS_2026-11-26.md), [external dependencies](docs/REMAINING_EXTERNAL_DEPENDENCIES.md), and [original specification](docs/original-spec.pdf). Earlier checkpoint/handoff files are historical; later progress entries supersede them.
 
 PoC-specific assumptions and implemented/deferred transfer decisions: [Assumptions and decisions](docs/ASSUMPTIONS_AND_DECISIONS.md).
+
+For the hosted frontend at delinquency-frontend.vercel.app and a backend on Render, follow [Render deployment and laptop setup](docs/RENDER_DEPLOYMENT.md). It includes exact apps/backend build/start settings, shared workspace installation, backend environment import, the one Vercel API-origin variable, and provider URL changes. Deployment preparation does not itself create or deploy a Render service.

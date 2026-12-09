@@ -84,7 +84,7 @@ export async function csrfAndOriginCheck(c: Context, next: Next) {
           console.warn(`[Security] Untrusted origin blocked by CSRF guard: ${origin}`);
           return c.json({
             error: 'CSRF_ORIGIN_FORBIDDEN',
-            message: 'Cross-origin request blocked by local security policy.'
+            message: 'Cross-origin request blocked by the configured browser origin policy.'
           }, 403);
         }
       } catch {

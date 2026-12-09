@@ -122,7 +122,7 @@ import { startJobs } from './jobs/index';
 
 const app = new Hono();
 
-// Local-only boundary: strictly restrict CORS to local development origins
+// Hosted console origins and local development use the same CORS/CSRF allowlist.
 const ALLOWED_ORIGINS = [
   ...remoteConsoleOrigins(),
   'http://localhost:5173',
@@ -145,8 +145,7 @@ app.use('*', cors({
 app.onError((err, c) => {
   console.error('[Hono:Error]', err);
   const origin = c.req.header('origin') || 'http://localhost:5173';
-  c.header('Access-Control-Allow-Origin', ALLOWED_ORIGINS.includes(origin) ? origin : '*');
-  c.header('Access-Control-Allow-Credentials', 'true');
+  if(ALLOWED_ORIGINS.includes(origin))c.header('Access-Control-Allow-Origin',origin);
   return c.json({
     error: 'INTERNAL_SERVER_ERROR',
     message: err.message || 'An unexpected error occurred'
@@ -3754,10 +3753,10 @@ app.get('/api/v1/integrations/health', requireOperatorAuth, async (c) => {
     smsState: opSettings.effective.sms ? 'ENABLED' : 'OFF',
     outboundPhoneCalls: opSettings.effective.outboundCalls ? 'ON' : 'OFF',
     consoleSecurity: {
-      boundary: 'LOCAL_LOOPBACK_ONLY',
+      boundary: 'PUBLIC_POC_CONSOLE',
       status: 'active',
-      accessModel: 'Direct Local Console (No Operator Login)',
-      explanation: 'Console operations are secured via local loopback binding (127.0.0.1 / localhost). Public ngrok tunnel requests to internal operations console routes are strictly rejected with HTTP 403.'
+      accessModel: 'Public PoC console (no operator login)',
+      explanation: 'Console access is public as requested by the owner. Browser origins are checked against the configured CORS allowlist. Provider callbacks retain their own authentication.'
     },
     database: {
       status: 'connected',
@@ -5403,7 +5402,7 @@ if (import.meta.main) {
 export { app };
 export default {
   port: config.PORT,
-  hostname: '127.0.0.1', // strictly bind to loopback for local development security
+  hostname: config.HOST,
   fetch: app.fetch,
   idleTimeout: 60
 };

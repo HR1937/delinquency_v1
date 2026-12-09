@@ -63,6 +63,7 @@ const ConfigSchema = z.object({
   BROWSER_TEST_TIMEZONE: z.string().default('Asia/Kolkata'),
   PUBLIC_BASE_URL: z.string().default('http://localhost:3000'),
   PORT: z.string().default('3000').transform(Number),
+  HOST: z.string().default(process.env.NODE_ENV==='production'?'0.0.0.0':'127.0.0.1'),
   ADMIN_SECRET: z.string().default('c6b24505f9923e445339f4ad59e9a4f6be592db44ce8832a818314953bf6da4b'),
   PAYMENT_PORTAL_BASE_URL: z.string().optional().default(''),
   SECURE_IVR_NUMBER: z.string().optional().default(''),
