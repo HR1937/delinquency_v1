@@ -1,5 +1,11 @@
 # Conversation edge-case review — 9 December 2026
 
+## Later 16:51 call — verification loop regression
+
+Actual provider records confirmed a surname-only transcript override reset the confirmed first name. Strict exact matching rejected Purohilt and dropped-P UROHIT; later partial letters were counted as unrelated names. The owner now explicitly requests approximate matching rather than repeated exact spelling. The latest policy accepts per-part edit similarity >=70%, allows one borderline clarification with a >=60% new reply, and rejects clearly different names immediately (<40%). This score is not speech confidence. Explicit recording permission remains required.
+
+Fixed preservation of confirmed components, single-part transcript targeting, isolated-letter assembly/correction, duplicate-turn recognition and hard question budgets. A go-ahead is not a name; repeated verbal false starts normalize without inventing a name. New regressions replay Purohilt, UROHIT, fragmented spelling, duplicate checks, missing-name and ambiguous-consent loops. The older exact-match requirements and attempt counter descriptions below are historical and superseded by the owner's latest rule. Focused verification: 60 tests / 352 assertions passed; backend build passed. No paid calls/SMS or historical conversation edits.
+
 This review expands beyond the reported identity error and the four business diagrams. Cases are derived from plausible borrower requests, actual state transitions, and provider retry/failure behavior. Automated/mocked coverage is not a live voice or carrier test. Each completed fix is tested, committed and pushed separately.
 
 | Borrower/system event | Finding and treatment | Evidence/status |

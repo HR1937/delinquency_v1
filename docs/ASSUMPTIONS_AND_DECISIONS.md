@@ -1,5 +1,11 @@
 # PoC assumptions and decisions
 
+## Latest owner override — 9 December, bounded approximate name checks
+
+This supersedes older exact-name-only/strict-spelling statements below for the owner's temporary PoC name method only. It does not change DOB/address or reference-number checks. Normalized edit similarity is a deterministic text score, not transcriber confidence or proof of identity. Each required name part at 70% or higher is accepted; a 40–70% borderline part gets at most one clarification and can be accepted at 60% or higher on a new reply. A clearly different part below 40% stops immediately. Names cannot omit explicit recording consent. Additional digits do not count as a similar genuine name.
+
+There is one borderline spelling question, at most two missing-name questions and one recording-permission question. Duplicate provider turns return await_reply; short spelling fragments return await_spelling. Neither permits repeated questions or per-letter acknowledgements. One-part corrections preserve other confirmed parts. Provider turn IDs distinguish a repeated model request from a new caller reply. Pure letter chunks and explicit corrections can be assembled across acknowledgements. Spelling prompts use a 3-second endpoint rule and isolated letter chunks a 4-second rule, subject to provider/transcriber behavior; no claim of live media verification.
+
 Updated 8 December 2026. The original Requirements Spec is authoritative; diagrams are interpretations. No dedicated assumptions file was found in the repository, so this register centralizes decisions previously scattered across progress/coverage notes.
 
 | Topic | Decision / assumption | Status or limitation |

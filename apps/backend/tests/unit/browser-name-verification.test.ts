@@ -1,5 +1,5 @@
 import {test,expect} from 'bun:test';
-import {assessBrowserName,decodeSpelling,providerNameUtterance} from '../../src/domain/accounts/BrowserNameVerification';
+import {assessBrowserName,decodeSpelling,providerNameUtterance,providerNameTurnKey} from '../../src/domain/accounts/BrowserNameVerification';
 import {browserPracticePolicy,identitySpeakingPlan} from '../../src/providers/vapi/BrowserCallPolicy';
 const expected={firstName:'Hetvi',lastName:'Purohit'};
 const advance=(result:any)=>({nameCheckState:result.nameCheckState,nameVerificationAttempts:result.nameVerificationAttempts,recordingConsent:result.recordingConsent,recordingConsentDeclined:result.recordingConsentDeclined,browserNameVerified:result.verified});
@@ -31,17 +31,43 @@ test('corrected first name retains an already matched surname and earlier record
  const initial=assessBrowserName(expected,{fullName:'Hithvi Purohit',recordingConsent:true});expect(initial.missingFields).toEqual(['firstName']);expect(initial.nextAction).toBe('ask_spelling');
  const fixed=assessBrowserName(expected,{spelledFirstName:'H-E-T-V-I'},advance(initial));expect(fixed.verified).toBe(true);
 });
-test('repeated equivalent failures and consent questions do not exhaust attempts',()=>{
- let r=assessBrowserName(expected,{fullName:'JTVI Purohit',recordingConsent:true});
- for(let i=0;i<5;i++)r=assessBrowserName(expected,{spelledFirstName:'J-T-V-I',spelledLastName:'P-U-R-O-H-I-T'},advance(r));
- expect(r.nameVerificationAttempts).toBe(1);expect(r.canRetry).toBe(true);
- expect(assessBrowserName(expected,{},advance(r)).nameVerificationAttempts).toBe(1);
+test('duplicate tool calls wait without repeating clarification or consuming more questions',()=>{
+ let r=assessBrowserName(expected,{fullName:'JTVI Purohit',recordingConsent:true},{},'','turn-1');
+ expect(r.nextAction).toBe('ask_spelling');
+ for(let i=0;i<5;i++)r=assessBrowserName(expected,{spelledFirstName:'J-T-V-I',spelledLastName:'P-U-R-O-H-I-T'},advance(r),'','turn-1');
+ expect(r.nameVerificationAttempts).toBe(1);expect(r.nextAction).toBe('await_reply');expect(r.nameCheckState.clarificationCount).toBe(1);
 });
-test('two different complete mismatches can stop, but a volunteered correction still verifies',()=>{
- let prior:any={recordingConsent:true},result:any;
- for(const fullName of ['Other One','Other Two']){result=assessBrowserName(expected,{fullName},prior);prior=advance(result);}
- expect(result.nextAction).toBe('end_call');expect(result.canRetry).toBe(false);
- expect(assessBrowserName(expected,{fullName:'Hetvi Purohit'},prior).verified).toBe(true);
+test('clearly different names stop immediately; a later volunteered close correction can still succeed',()=>{
+ const wrong=assessBrowserName(expected,{fullName:'Other Person',recordingConsent:true});expect(wrong.nextAction).toBe('end_call');expect(wrong.canRetry).toBe(false);
+ expect(assessBrowserName(expected,{fullName:'Hetvi Purohit'},advance(wrong)).verified).toBe(true);
+});
+test('the reported Purohilt and dropped-P spellings are accepted without a spelling loop',()=>{
+ const first=assessBrowserName(expected,{fullName:'Hetvi Purohilt'},{},'','turn-1');expect(first.nameMatches).toBe(true);expect(first.nameSimilarity.last).toBeGreaterThanOrEqual(70);expect(first.nextAction).toBe('ask_recording_permission');
+ expect(assessBrowserName(expected,{recordingConsent:true},advance(first),'','turn-2').verified).toBe(true);
+ expect(assessBrowserName(expected,{fullName:'My name is— My name is Hetvi Purohilt',recordingConsent:true}).verified).toBe(true);
+ expect(assessBrowserName(expected,{fullName:'Yeah, go ahead.'}).nextAction).toBe('ask_name');
+ const partial=assessBrowserName(expected,{firstName:'Hetvi',recordingConsent:true});
+ const surname=assessBrowserName(expected,{spelledLastName:'U-R-O-H-I-T'},advance(partial),'U-R-O-H-I-T.','turn-last');expect(surname.verified).toBe(true);expect(surname.missingFields).toEqual([]);
+});
+test('borderline similarity gets one clarification, never an alternating first/last loop',()=>{
+ const first=assessBrowserName(expected,{fullName:'JTVI Purohit',recordingConsent:true},{},'','turn-1');expect(first.nextAction).toBe('ask_spelling');expect(first.missingFields).toEqual(['firstName']);
+ const close=assessBrowserName(expected,{spelledFirstName:'J-T-V-I'},advance(first),'','turn-2');expect(close.verified).toBe(true);
+ const uncertain=assessBrowserName(expected,{spelledFirstName:'X-X-X'},advance(first),'','turn-2');expect(uncertain.nextAction).toBe('end_call');expect(uncertain.canRetry).toBe(false);
+});
+test('single-letter fragments wait silently and never clear a confirmed first name',()=>{
+ const initial=assessBrowserName(expected,{firstName:'Hetvi',recordingConsent:true});
+ let state=advance(initial);
+ for(const [i,fragment] of ['P','P-U','P-U-R-O-H-I-T'].entries()){
+  const r=assessBrowserName(expected,{spelledLastName:fragment},state,fragment,'letter-turn-'+i);
+  expect(r.nameCheckState.firstConfirmed).toBe(true);expect(r.nextAction).toBe(i<2?'await_spelling':'continue');state=advance(r);
+ }
+});
+test('missing-name and recording-permission questions have a hard budget',()=>{
+ let r=assessBrowserName(expected,{}, {},'','turn-1');expect(r.nextAction).toBe('ask_name');
+ r=assessBrowserName(expected,{},advance(r),'','turn-2');expect(r.nextAction).toBe('ask_name');
+ r=assessBrowserName(expected,{},advance(r),'','turn-3');expect(r.nextAction).toBe('end_call');
+ const name=assessBrowserName(expected,{fullName:'Hetvi Purohit'},{},'','name-turn');expect(name.nextAction).toBe('ask_recording_permission');
+ expect(assessBrowserName(expected,{},advance(name),'','unclear-permission').nextAction).toBe('end_call');
 });
 test('recording refusal, revocation and wrong-person/refusal statements remain authoritative',()=>{
  const valid=assessBrowserName(expected,{fullName:'Hetvi Purohit',recordingConsent:true});
@@ -64,7 +90,20 @@ test('provider context uses the last user turn, never the assistant or a model-s
 test('saved prompt and per-call policy agree on clarification, latest correction and complete mismatch limits',()=>{
  const original="The maximum is two verification attempts for this PoC unless trusted configuration specifies a stricter limit. Do not keep probing or invent alternative questions.";
  const policy=browserPracticePolicy({messages:[{role:'system',content:original}]});const text=policy.modelMessages[0].content;
- expect(text).not.toContain(original);expect(text).toContain('two distinct complete mismatching');expect(text).toContain('LAST complete correction');expect(text).toContain('canRetry true');
+ expect(text).not.toContain(original);expect(text).toContain('at least 70 percent');expect(text).toContain('LAST complete self-correction');expect(text).toContain('ONE brief clarification');
  const again=browserPracticePolicy({messages:policy.modelMessages});expect(again.modelMessages[0].content).toBe(text);
- const rule=identitySpeakingPlan.customEndpointingRules[0];expect(new RegExp(rule.regex).test('Please spell only your first name')).toBe(true);expect(new RegExp(rule.regex).test('What happened with the payment?')).toBe(false);expect(rule.timeoutSeconds).toBe(2);
+ const rule=identitySpeakingPlan.customEndpointingRules[0];expect(new RegExp(rule.regex).test('Please spell only your first name')).toBe(true);expect(new RegExp(rule.regex).test('What happened with the payment?')).toBe(false);expect(rule.timeoutSeconds).toBe(3);const letterRule=identitySpeakingPlan.customEndpointingRules[1];expect(new RegExp(letterRule.regex).test('P. U.')).toBe(true);expect(new RegExp(letterRule.regex).test('My full name is Hetvi')).toBe(false);
+});
+
+test('spelled letters split across acknowledgements assemble as one surname and an explicit correction replaces a misheard letter',()=>{
+ const messages=[{role:'bot',message:'Please spell your surname.'},{role:'user',message:'E.'},{role:'user',message:'P. I said, I said, I said P.'},{role:'bot',message:'Thank you.'},...['U.','R. O.','H. I. T.'].map(message=>({role:'user',message}))];
+ const assembled=providerNameUtterance({artifact:{messages}});expect(decodeSpelling(assembled).replace(/[^a-z]/g,'')).toBe('purohit');
+ const first=assessBrowserName(expected,{firstName:'Hetvi',recordingConsent:true});
+ expect(assessBrowserName(expected,{spelledLastName:'T'},advance(first),assembled,'letters-complete').verified).toBe(true);
+ const turn=providerNameTurnKey({artifact:{messages}});expect(providerNameTurnKey({artifact:{messages:[...messages,{role:'tool_calls'}]}})).toBe(turn);
+ expect(providerNameTurnKey({artifact:{messages:[...messages,{role:'user',message:'New reply'}]}})).not.toBe(turn);
+});
+test('the previous exact-attempt prompt clause is removed rather than left in conflict with the new policy',()=>{
+ const old='The backend counts at most two distinct complete mismatching name submissions. Partial names, consent-only follow-ups and duplicate checks are clarification, not failed attempts. Follow nextAction exactly: verified false with canRetry true is NOT a final rejection. A volunteered corrected spelling must be evaluated before ending. Never invent additional verification questions.';
+ expect(browserPracticePolicy({messages:[{role:'system',content:old}]}).modelMessages[0].content).not.toContain(old);
 });

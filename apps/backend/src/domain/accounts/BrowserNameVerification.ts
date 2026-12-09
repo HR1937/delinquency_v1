@@ -10,10 +10,13 @@ export function decodeSpelling(value:string){
 }
 const collapseLetters=(text:string)=>text.replace(/\b[a-z](?:[-.]+[a-z]){1,}\b/gi,p=>p.replace(/[-.]/g,'')).replace(/\b(?:[a-z]\s+){2,}[a-z]\b/gi,p=>p.replace(/\s/g,''));
 export function latestNameText(value:string){
+ if(/^(?:[a-z](?:[\s,.-]+|$))+$/i.test(value.trim()))return decodeSpelling(value.trim());
  // Sentence/correction boundaries choose the latest statement, never the candidate closest to the expected name.
  const text=collapseLetters(value.trim().slice(0,1000));
  const clauses=text.split(/[.!?;]+|\b(?:actually|sorry|i mean|correction)\b|\bno\s*,/gi).map(v=>v.trim()).filter(Boolean);
- return (clauses.at(-1)||'').replace(/^(?:(?:okay|yes|yeah)[,\s]+)*(?:my (?:full )?name is|i am|i'm|this is)\s+/i,'').trim();
+ let latest=clauses.at(-1)||'';
+ for(let i=0;i<3;i++){const next=latest.replace(/^(?:(?:okay|yes|yeah)[,\s]+)*(?:my (?:full )?name is|i am|i'm|this is)[\s—-]+/i,'').trim();if(next===latest)break;latest=next;}
+ return latest;
 }
 /** Only the authenticated provider message supplies this; the model's tool arguments cannot overwrite it. */
 export function providerNameUtterance(message:any){
@@ -21,58 +24,104 @@ export function providerNameUtterance(message:any){
  if(!messages)return '';
  const last=messages.filter(m=>m.role==='user').at(-1);
  const text=last?.message||last?.content;
- return typeof text==='string'?text.slice(0,1000):'';
+ if(typeof text!=='string')return '';
+ const fragments:string[]=[];let prompted=false;
+ for(const m of messages){
+  const value=m.message||m.content;if(typeof value!=='string')continue;
+  if(['assistant','bot'].includes(m.role)&&/spell|letter by letter|phonetic/i.test(value)){fragments.length=0;prompted=true;continue;}
+  if(m.role!=='user'||!prompted)continue;
+  const correction=/i said|i mean|actually/i.test(value);
+  const clean=correction?value.split(/i said|i mean|actually/gi).at(-1)!.trim():value.trim();
+  if(!/^(?:[a-z](?:[\s,.-]+|$))+$/i.test(clean)){fragments.length=0;continue;}
+  if(correction&&fragments.length)fragments.pop();fragments.push(clean);
+ }
+ return (fragments.length>1?fragments.join(' '):text).slice(0,1000);
 }
+export function providerNameTurnKey(message:any){
+ const messages=[message.artifact?.messages,message.messages,message.artifact?.messagesOpenAIFormatted].find(v=>Array.isArray(v)&&v.length)||[];
+ const index=messages.findLastIndex((m:any)=>m.role==='user');if(index<0)return '';
+ const last=messages[index];return createHash('sha256').update(JSON.stringify([last.time??last.secondsFromStart??index,last.message||last.content])).digest('hex');
+}
+/** A deterministic edit-similarity score, not a speech-recognition confidence or authentication probability. */
+export function nameSimilarity(a:string,b:string){
+ const x=Array.from(key(a)),y=Array.from(key(b));if(!x.length||!y.length)return 0;
+ let row=y.map((_,i)=>i+1);row.unshift(0);
+ for(let i=0;i<x.length;i++){const next=[i+1];for(let j=0;j<y.length;j++)next.push(Math.min(next[j]+1,row[j+1]+1,row[j]+(x[i]===y[j]?0:1)));row=next;}
+ return 1-row[y.length]/Math.max(x.length,y.length);
+}
+export const NAME_MATCH_POLICY={accept:0.70,afterClarification:0.60,clearlyDifferent:0.40,maxClarifications:1,maxNameQuestions:2,maxPermissionQuestions:1};
 type ExpectedName=string|{firstName:string;lastName:string};
-export function assessBrowserName(expected:ExpectedName,response:Record<string,any>,prior:Record<string,any>={},providerUtterance=''){
- const parts=typeof expected==='string'?expected.trim().split(/\s+/):[];
- const first=typeof expected==='string'?parts[0]||'':expected.firstName;
- const last=typeof expected==='string'?parts.slice(1).join(' '):expected.lastName;
- const expectedKey=key(`${first} ${last}`),firstKey=key(first),lastKey=key(last);
- const state=prior.nameCheckState||{};
- let firstConfirmed=state.firstConfirmed===true,lastConfirmed=state.lastConfirmed===true;
- // Older verified sessions remain verified on consent-only follow-ups, but explicit changes are checked again.
- if(prior.browserNameVerified===true&&!prior.nameCheckState){firstConfirmed=true;lastConfirmed=true;}
+export function assessBrowserName(expected:ExpectedName,response:Record<string,any>,prior:Record<string,any>={},providerUtterance='',providerTurn=''){
+ const words=typeof expected==='string'?expected.trim().split(/\s+/):[];
+ const first=typeof expected==='string'?words[0]||'':expected.firstName,last=typeof expected==='string'?words.slice(1).join(' '):expected.lastName;
+ const state=prior.nameCheckState||{},policy=NAME_MATCH_POLICY;
+ let firstScore=state.firstScore??(state.firstConfirmed||prior.browserNameVerified?1:0),lastScore=state.lastScore??(state.lastConfirmed||prior.browserNameVerified?1:0);
+ let full=typeof response.fullName==='string'?latestNameText(response.fullName):'';
+ if(/^(?:(?:yeah|yes|okay|ok|sure)[,\s.!]*)*(?:go ahead)[\s.!]*$/i.test(full))full='';
+ let suppliedFirst=typeof response.spelledFirstName==='string'?decodeSpelling(response.spelledFirstName):typeof response.firstName==='string'?response.firstName:'';
+ let suppliedLast=typeof response.spelledLastName==='string'?decodeSpelling(response.spelledLastName):typeof response.lastName==='string'?response.lastName:'';
+ const candidate=latestNameText(providerUtterance),hasSpelling=/\b[a-z](?:[\s.-]+[a-z]){2,}\b/i.test(providerUtterance);
+ const unambiguous=candidate.trim().split(/\s+/).length<=5&&!/\b(?:my|name|first|last|is|and|for|as|in|please|thanks|thank|yes|not)\b/i.test(candidate);
+ let usedProviderSpellingCorrection=false;
+ if(hasSpelling&&unambiguous){
+  const single=!/[\s,]/.test(candidate);
+  const target=state.pendingField||(suppliedLast&&key(suppliedLast)===key(candidate)?'last':suppliedFirst&&key(suppliedFirst)===key(candidate)?'first':firstScore>=policy.accept&&lastScore<policy.accept?'last':lastScore>=policy.accept&&firstScore<policy.accept?'first':null);
+  if(key(candidate)===key(first+last)){full=candidate;suppliedFirst='';suppliedLast='';}
+  else if(single&&target){full='';suppliedFirst=target==='first'?candidate:'';suppliedLast=target==='last'?candidate:'';}
+  else if(!single||key(candidate)===key(first+last)){full=candidate;suppliedFirst='';suppliedLast='';}
+  usedProviderSpellingCorrection=true;
+ }
+ if(full&&!suppliedFirst&&!suppliedLast){
+  if(key(full)===key(first+last)){suppliedFirst=first;suppliedLast=last;}
+  else if(state.pendingField==='last'&&!/\s/.test(full)){suppliedLast=full;}
+  else if(state.pendingField==='first'&&!/\s/.test(full)){suppliedFirst=full;}
+  else if(key(full)===key(first)){suppliedFirst=full;}
+  else if(key(full)===key(last)){suppliedLast=full;}
+  else{const parts=full.replace(/,/g,' ').trim().split(/\s+/),n=first.trim().split(/\s+/).length;suppliedFirst=parts.slice(0,n).join(' ');suppliedLast=parts.slice(n).join(' ');}
+ }
+ const valid=(v:string)=>!!key(v)&&v.length<=200;
+ const inputKey=createHash('sha256').update(JSON.stringify([key(suppliedFirst),key(suppliedLast),response.recordingConsent,response.notBorrower,response.declinedVerification])).digest('hex');
+ const turn=providerTurn||inputKey,duplicate=state.lastTurn===turn;
+ const clarified=Number(state.clarificationCount||0),questions=Number(state.nameQuestions||0),permissions=Number(state.permissionQuestions||0);
+ const newReply=!duplicate,hasInput=!!(suppliedFirst||suppliedLast);
+ const threshold=clarified>0&&newReply&&hasInput?policy.afterClarification:policy.accept;
+ let fragment=false;
+ for(const [value,wanted,part,spelled] of [[suppliedFirst,first,'first',!!response.spelledFirstName],[suppliedLast,last,'last',!!response.spelledLastName]] as const){
+  if(!value)continue;
+  if((spelled||hasSpelling)&&key(value).length<=2&&key(wanted).length>key(value).length){fragment=true;continue;}
+  const digits=(v:string)=>(key(v).match(/\d+/g)||[]).join('');
+  const score=valid(value)&&digits(value)===digits(wanted)?nameSimilarity(value,wanted):0;
+  if(part==='first')firstScore=score;else lastScore=score;
+ }
+ // Once a fuzzy match is accepted after clarification, a consent-only turn must not downgrade it.
+ const firstConfirmed=firstScore>=threshold||state.firstConfirmed===true&&(!suppliedFirst||duplicate);
+ const lastConfirmed=!key(last)||lastScore>=threshold||state.lastConfirmed===true&&(!suppliedLast||duplicate);
+ const nameMatches=!!key(first)&&firstConfirmed&&lastConfirmed;
  const recordingRefusal=/\b(?:do not|don't)\s+(?:consent|agree)\b|\b(?:do not|don't|stop)\s+record(?:ing)?\b/i.test(providerUtterance);
  const wrongPerson=/^\s*(?:no[, ]+)?(?:i(?:'m| am) not (?:the borrower|the account holder)|you (?:have |have got |got )?(?:the )?wrong (?:person|number))/i.test(providerUtterance);
  const consentDeclined=recordingRefusal||response.recordingConsent===false||(response.recordingConsent===undefined&&prior.recordingConsentDeclined===true);
- const consent=consentDeclined?false:response.recordingConsent===true||prior.recordingConsent===true;
- let full=typeof response.fullName==='string'?latestNameText(response.fullName):'';
- let suppliedFirst=typeof response.spelledFirstName==='string'?decodeSpelling(response.spelledFirstName):typeof response.firstName==='string'?response.firstName:'';
- let suppliedLast=typeof response.spelledLastName==='string'?decodeSpelling(response.spelledLastName):typeof response.lastName==='string'?response.lastName:'';
- const hasSpelling=/\b[a-z](?:[\s.-]+[a-z]){2,}\b/i.test(providerUtterance);
- const negated=/\b(?:not|isn't|is not|someone else|wrong person)\b/i.test(providerUtterance);
- let usedProviderSpellingCorrection=false;
- const candidate=latestNameText(providerUtterance);
- const unambiguous=candidate.trim().split(/\s+/).length<=5&&!/\b(?:my|name|first|last|is|and|for|as|in|please|thanks|thank|yes)\b/i.test(candidate);
- if(hasSpelling&&!negated&&unambiguous){full=candidate;suppliedFirst='';suppliedLast='';usedProviderSpellingCorrection=true;}
- let mismatch=false,hasInput=false;
- const valid=(value:string)=>!!key(value)&&value.length<=200;
- if(suppliedFirst||suppliedLast){
-  if(suppliedFirst){hasInput=true;firstConfirmed=valid(suppliedFirst)&&key(suppliedFirst)===firstKey;mismatch ||= !firstConfirmed;}
-  if(suppliedLast){hasInput=true;lastConfirmed=valid(suppliedLast)&&key(suppliedLast)===lastKey;mismatch ||= !lastConfirmed;}
- }else if(full){
-  hasInput=true;const value=key(full);
-  if(valid(full)&&value===expectedKey&&!!firstKey){firstConfirmed=true;lastConfirmed=true;}
-  else if(valid(full)&&value===firstKey&&!!lastKey){firstConfirmed=true;}
-  else if(valid(full)&&value===lastKey&&!!firstKey){lastConfirmed=true;}
-  else{const words=full.replace(/[,]+/g,' ').trim().split(/\s+/),count=first.trim().split(/\s+/).length;
-   firstConfirmed=valid(full)&&words.length>count&&key(words.slice(0,count).join(' '))===firstKey;
-   lastConfirmed=valid(full)&&words.length>count&&key(words.slice(count).join(' '))===lastKey;mismatch=true;
-  }
- }
- const effectiveKey=suppliedFirst||suppliedLast?key(`${suppliedFirst||(firstConfirmed?first:'')} ${suppliedLast||(lastConfirmed?last:'')}`):key(full);
- const fingerprint=hasInput?createHash('sha256').update(effectiveKey).digest('hex'):'';
- const fingerprints:Array<string>=Array.isArray(state.mismatchFingerprints)?state.mismatchFingerprints:[];
- const completeSubmission=!!(suppliedFirst&&suppliedLast||suppliedFirst&&lastConfirmed||suppliedLast&&firstConfirmed||full.trim().split(/\s+/).length>1);
- const distinctMismatch=mismatch&&completeSubmission&&!fingerprints.includes(fingerprint);
- const attempts=Math.max(0,Number(prior.nameVerificationAttempts)||0)+(distinctMismatch?1:0);
- const nameMatches=!!expectedKey&&firstConfirmed&&lastConfirmed;
+ const consent=!consentDeclined&&(response.recordingConsent===true||prior.recordingConsent===true);
  const stopped=wrongPerson||response.notBorrower===true||response.declinedVerification===true||consentDeclined;
  const verified=nameMatches&&consent&&!stopped;
- const missingFields=!firstConfirmed&&!lastConfirmed?['firstName','lastName']:!firstConfirmed?['firstName']:!lastConfirmed?['lastName']:[];
- const nextAction=stopped?'end_call':verified?'continue':nameMatches?'ask_recording_permission':attempts>=2?'end_call':mismatch?'ask_spelling':!hasInput&&!firstConfirmed&&!lastConfirmed?'ask_name':!firstConfirmed?'ask_first_name':'ask_last_name';
- const instruction=verified?'Name and recording permission confirmed. Call get_borrower_context now and continue.':stopped?'Respect the refusal, wrong-person statement or recording refusal. Do not disclose account details; end politely.':nextAction==='end_call'?'Two distinct complete mismatching name submissions remain unconfirmed. Do not disclose account details. Offer the available human assistance or end politely. A new volunteered correction must still be evaluated.':nextAction==='ask_recording_permission'?'Name is confirmed. Ask only for recording permission; do not ask for the name again.':nextAction==='ask_last_name'?'Only the first name is confirmed. Ask for the surname, not both names or an invented identity.':nextAction==='ask_first_name'?'The surname is confirmed. Ask only for the first name.':nextAction==='ask_name'?'No usable name was supplied. Ask for the full name, one question at a time.':'This is a clarification, NOT a final identity rejection. Ask only for the unconfirmed name part to be spelled slowly. Retain confirmed parts and recording consent. Use the LAST correction from the complete utterance, not an earlier misheard spelling. Do not end or claim verification is impossible while this nextAction asks for clarification.';
- return {verified,nameMatches,recordingConsent:consent,recordingConsentDeclined:consentDeclined,nameVerificationAttempts:attempts,nextAction,missingFields,canRetry:!stopped&&!verified&&attempts<2,usedProviderSpellingCorrection,
-  nameCheckState:{firstConfirmed,lastConfirmed,mismatchFingerprints:[...fingerprints,...(distinctMismatch?[fingerprint]:[])].slice(-2)},message:instruction};
+ const clearMismatch=!fragment&&hasInput&&(suppliedFirst&&firstScore<policy.clearlyDifferent||suppliedLast&&lastScore<policy.clearlyDifferent);
+ const missingFields=[...(!firstConfirmed?['firstName']:[]),...(!lastConfirmed?['lastName']:[])];
+ let nextAction:string;
+ if(stopped)nextAction='end_call';
+ else if(verified)nextAction='continue';
+ else if(fragment)nextAction='await_spelling';
+ else if(nameMatches)nextAction=duplicate?'await_reply':permissions>=policy.maxPermissionQuestions?'end_call':'ask_recording_permission';
+ else if(clearMismatch)nextAction='end_call';
+ else if(duplicate)nextAction='await_reply';
+ else if(questions>=policy.maxNameQuestions)nextAction='end_call';
+ else if(hasInput&&((suppliedFirst&&!firstConfirmed)||(suppliedLast&&!lastConfirmed)))nextAction=clarified>=policy.maxClarifications?'end_call':'ask_spelling';
+ else if(!firstConfirmed&&!lastConfirmed)nextAction='ask_name';
+ else nextAction=!firstConfirmed?'ask_first_name':'ask_last_name';
+ const askName=['ask_name','ask_first_name','ask_last_name','ask_spelling'].includes(nextAction);
+ const askSpelling=nextAction==='ask_spelling';
+ const pendingField=missingFields.length===1?(missingFields[0]==='firstName'?'first':'last'):null;
+ const message=verified?'Name similarity and recording permission accepted. Call get_borrower_context now; do not ask for names again.':stopped?'Respect the wrong-person statement or refusal. Disclose no account details and end politely.':nextAction==='end_call'?'The name is clearly different or the single clarification budget is exhausted. Do not ask for spelling again. Disclose no account details; end politely or offer available human assistance without claiming a transfer.':nextAction==='await_spelling'?'Only a letter fragment was received. Remain silent and let the caller finish. Do not say thank you after letters, repeat a question or reset confirmed name parts.':nextAction==='await_reply'?'This turn was already evaluated. Do not ask the question again or call verify_identity repeatedly. Wait for a new caller reply.':nextAction==='ask_recording_permission'?'The name is accepted. Ask once for explicit permission to continue this recorded conversation; do not ask for either name again.':nextAction==='ask_first_name'?'Ask only for the first name; retain the surname.':nextAction==='ask_last_name'?'Ask only for the surname; retain the first name.':nextAction==='ask_name'?'Ask once for the full name; a general go-ahead is not a name.':'One brief clarification is allowed for only the unconfirmed name part. Do not restart verification or repeatedly ask for both names. Accept the next sufficiently similar correction; otherwise stop politely.';
+ const attempts=Number(prior.nameVerificationAttempts||0)+(hasInput&&!nameMatches&&!fragment&&newReply&&((suppliedFirst&&!firstConfirmed)||(suppliedLast&&!lastConfirmed))?1:0);
+ return {verified,nameMatches,recordingConsent:consent,recordingConsentDeclined:consentDeclined,nameVerificationAttempts:attempts,nextAction,missingFields,canRetry:askName||nextAction==='ask_recording_permission',usedProviderSpellingCorrection,
+  nameSimilarity:{first:Math.round(firstScore*100),last:Math.round(lastScore*100),acceptanceThreshold:Math.round(threshold*100),metric:'normalized_edit_similarity_not_transcriber_confidence'},
+  nameCheckState:{policyVersion:2,firstConfirmed,lastConfirmed,firstScore,lastScore,lastTurn:turn,clarificationCount:clarified+(askSpelling?1:0),nameQuestions:questions+(askName?1:0),permissionQuestions:permissions+(nextAction==='ask_recording_permission'?1:0),pendingField},message};
 }

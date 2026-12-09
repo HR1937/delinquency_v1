@@ -181,7 +181,7 @@ export async function browserToolBoundary(c: any, next: any) {
     if(browserPractice&&tool==='verify-identity'&&raw.method==='name'){
       const result=await db.transaction(async tx=>{
        const fresh=(await tx.execute(sql`SELECT participant_context FROM conversation_sessions WHERE id=${session.id} FOR UPDATE`))[0] as any;
-       const assessed=assessBrowserName({firstName:borrower?.firstName||'',lastName:borrower?.lastName||''},raw.response||{},fresh?.participant_context||{},typeof raw.providerNameUtterance==='string'?raw.providerNameUtterance:'');
+       const assessed=assessBrowserName({firstName:borrower?.firstName||'',lastName:borrower?.lastName||''},raw.response||{},fresh?.participant_context||{},typeof raw.providerNameUtterance==='string'?raw.providerNameUtterance:'',typeof raw.providerNameTurnKey==='string'?raw.providerNameTurnKey:'');
        const next={browserNameVerified:assessed.verified,recordingConsent:assessed.recordingConsent,recordingConsentDeclined:assessed.recordingConsentDeclined,nameVerificationAttempts:assessed.nameVerificationAttempts,nameCheckState:assessed.nameCheckState,verificationMethod:'browser_test_name_only'};
        await tx.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||${JSON.stringify(next)}::jsonb`,toolInvocations:sql`${conversationSessions.toolInvocations} || ${JSON.stringify([{name:'verify-identity',result:assessed,timestamp:new Date().toISOString()}])}::jsonb`,updatedAt:new Date()}).where(eq(conversationSessions.id,session.id));return assessed;
       });
