@@ -6,7 +6,8 @@ import {sql,eq} from 'drizzle-orm';
 import {config} from '../config';
 import {requireOperatorAuth} from '../utils/security';
 import {humanEscalations,conversationSessions} from '../db/schema';
-import {getHandoff,latestHandoff,handoffView,startHumanHandoff,cancelHandoff,conferenceXml,handoffUrl,handoffBase,handoffClient,notifyHandoffFailure,advanceHumanQueue,staffBriefing} from '../domain/escalation/HumanHandoff';
+import {TelephoneDestinationPolicy} from '../providers/twilio/TelephoneDestinationPolicy';
+import {getHandoff,latestHandoff,handoffView,startHumanHandoff,cancelHandoff,conferenceXml,handoffUrl,handoffBase,handoffClient,notifyHandoffFailure,advanceHumanQueue,staffBriefing,humanAudioMode} from '../domain/escalation/HumanHandoff';
 
 export const handoffRoutes=new Hono();handoffRoutes.use('*',requireOperatorAuth);
 handoffRoutes.get('/sessions/:id/browser-token',async c=>{
@@ -18,7 +19,38 @@ handoffRoutes.post('/sessions/:id/browser-ready',async c=>{
  const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,c.req.param('id'))});if(!session||session.endedAt||session.transportType==='PSTN')return c.json({error:'Active browser conversation required'},409);
  await db.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||${JSON.stringify({browserAudioReadyAt:new Date().toISOString()})}::jsonb`}).where(eq(conversationSessions.id,session.id));return c.json({success:true});
 });
-handoffRoutes.get('/sessions/:id',async c=>{const row=await latestHandoff(c.req.param('id'));if(!row){const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,c.req.param('id'))});return c.json({handoff:null,sessionActive:!!session&&!session.endedAt});}const contact=await db.query.qaEscalationRecipients.findFirst({where:(r,{eq})=>eq(r.id,row.contact_id)});return c.json({handoff:{...handoffView(row),staffName:contact?.displayName}});});
+handoffRoutes.get('/sessions/:id',async c=>{const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,c.req.param('id'))});const phone=session?.phoneNumberId?await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)}):null;const choice={audioMode:session?humanAudioMode(session):'browser',borrowerPhoneEnding:phone?.phoneE164.slice(-4),transportType:session?.transportType};const row=await latestHandoff(c.req.param('id'));if(!row)return c.json({...choice,handoff:null,sessionActive:!!session&&!session.endedAt});const contact=await db.query.qaEscalationRecipients.findFirst({where:(r,{eq})=>eq(r.id,row.contact_id)});return c.json({...choice,handoff:{...handoffView(row),staffName:contact?.displayName}});});
+handoffRoutes.post('/sessions/:id/audio-mode',async c=>{
+ const body=await c.req.json();if(!['browser','phone'].includes(body.audioMode))return c.json({error:'Choose browser or phone audio'},422);
+ const result=await db.transaction(async tx=>{
+  const session=(await tx.execute(sql`SELECT * FROM conversation_sessions WHERE id=${c.req.param('id')} FOR UPDATE`))[0] as any;
+  if(!session||session.ended_at||session.transport_type==='PSTN')return false;
+  if((await tx.execute(sql`SELECT id FROM human_handoffs WHERE conversation_session_id=${session.id}`)).length)return false;
+  const changed=(session.participant_context?.humanAudioMode||'browser')!==body.audioMode;
+  await tx.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||${JSON.stringify({humanAudioMode:body.audioMode,humanPhoneConsent:body.audioMode==='phone',...(changed?{browserAudioReadyAt:null}:{})})}::jsonb`}).where(eq(conversationSessions.id,session.id));return true;
+ });
+ return result?c.json({success:true,audioMode:body.audioMode}):c.json({error:'The audio choice can only change before a transfer starts in an active browser conversation.'},409);
+});
+// The browser confirms its AI audio is disconnected before any borrower phone is dialled.
+handoffRoutes.post('/:id/phone-ready',async c=>{
+ const row=await getHandoff(c.req.param('id'));if(!row)return c.json({error:'Transfer not found'},404);
+ const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,row.conversation_session_id)});
+ if(!session||session.transportType==='PSTN'||humanAudioMode(session)!=='phone'||(session.participantContext as any)?.humanPhoneConsent!==true)return c.json({error:'Phone continuation was not chosen'},409);
+ if(row.status!=='accepted')return c.json({success:false,handoff:handoffView(row),message:'No new phone call made.'});
+ if(new Date(row.expires_at)<=new Date()){await cancelHandoff(row);return c.json({error:'Transfer expired before borrower phone continuation.'},409);}
+ const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});
+ const contact=await db.query.qaEscalationRecipients.findFirst({where:(r,{eq})=>eq(r.id,row.contact_id)});
+ const stops=await db.query.dncRecords.findMany({where:(d,{and,eq})=>and(eq(d.loanId,session.loanId!),eq(d.isActive,true))});
+ if(!phone?.isActive||phone.dnc||phone.phoneE164===contact?.phoneE164||stops.some(d=>['account','both'].includes(d.scope)||d.phoneNumberId===phone.id)||!(await TelephoneDestinationPolicy.check(phone.phoneE164)).permitted){await cancelHandoff(row);return c.json({error:'Borrower phone is suppressed, matches the helper, or lacks provider approval. No borrower call was made.'},409);}
+ const claimed=await db.execute(sql`UPDATE human_handoffs SET status='connecting',updated_at=now() WHERE id=${row.id} AND status='accepted' AND borrower_call_sid IS NULL RETURNING id`);
+ if(!claimed.length)return c.json({success:false,message:'Phone connection already requested; no duplicate call made.'});
+ try{
+  const caller=await handoffClient().calls.create({from:config.TWILIO_VOICE_NUMBER,to:phone.phoneE164,url:handoffUrl(row.id,'borrower-connect'),method:'POST',timeout:25,statusCallback:handoffUrl(row.id,'borrower-status'),statusCallbackMethod:'POST',statusCallbackEvent:['completed']});
+  const saved=await db.execute(sql`UPDATE human_handoffs SET borrower_call_sid=${caller.sid},updated_at=now() WHERE id=${row.id} AND status IN ('connecting','connected') RETURNING id`);
+  if(!saved.length)await handoffClient().calls(caller.sid).update({status:'completed'});
+  return c.json({success:!!saved.length});
+ }catch{await db.execute(sql`UPDATE human_handoffs SET status='unconfirmed',failure_reason='Borrower dial could not be confirmed; do not repeat automatically',updated_at=now() WHERE id=${row.id} AND status='connecting'`);await handoffClient().calls(row.human_call_sid).update({status:'completed'}).catch(()=>{});return c.json({error:'Borrower phone connection could not be confirmed; no automatic redial.'},502);}
+});
 handoffRoutes.post('/sessions/:id',async c=>{try{const b=await c.req.json();return c.json(await startHumanHandoff(c.req.param('id'),b.reason||'HUMAN_REQUESTED',b.notes||'Operator requested live handoff',undefined,b.phoneBridgeConsent===true));}catch(e){return c.json({error:(e as Error).message},422);}});
 handoffRoutes.post('/:id/cancel',async c=>{const body=await c.req.json().catch(()=>({}));await cancelHandoff(await getHandoff(c.req.param('id')),undefined,body.endConversation===true);return c.json({success:true});});
 export const handoffWebhooks=new Hono();
@@ -31,6 +63,10 @@ handoffWebhooks.post('/:id/:action',async c=>{
  const id=c.req.param('id'),action=c.req.param('action');if(!/^[0-9a-f-]{36}$/i.test(id))return c.text('Not found',404);
  const row=await getHandoff(id),body=c.get('handoffBody' as never) as any;if(!row)return c.text('Not found',404);
  const response=new twilio.twiml.VoiceResponse();
+ if(action==='connected-announcement'){
+  if(row.status==='connected')response.say('You are now connected to each other. The automated assistant has left the conversation. Please speak directly with one another.');
+  return c.body(response.toString(),200,{'Content-Type':'text/xml'});
+ }
  if(action==='conference-status'){
   if(body.FriendlyName!==`servicing-${id}`||row.conference_sid&&row.conference_sid!==body.ConferenceSid)return c.text('Conference mismatch',403);
   const event=body.StatusCallbackEvent;
@@ -40,12 +76,28 @@ handoffWebhooks.post('/:id/:action',async c=>{
    if(!['accepted','connecting','connected'].includes(row.status))return c.text('Handoff not accepted',409);
    if(body.CallSid===row.human_call_sid)await db.execute(sql`UPDATE human_handoffs SET human_joined_at=coalesce(human_joined_at,now()),conference_sid=${String(body.ConferenceSid)},updated_at=now() WHERE id=${id}`);
    if(body.CallSid===row.borrower_call_sid)await db.execute(sql`UPDATE human_handoffs SET borrower_joined_at=coalesce(borrower_joined_at,now()),conference_sid=${String(body.ConferenceSid)},updated_at=now() WHERE id=${id}`);
-   const fresh=await getHandoff(id);if(fresh.human_joined_at&&fresh.borrower_joined_at){await db.execute(sql`UPDATE human_handoffs SET status='connected',updated_at=now() WHERE id=${id}`);await db.update(humanEscalations).set({status:'in_progress',updatedAt:new Date()}).where(eq(humanEscalations.id,row.escalation_id));}
+   const fresh=await getHandoff(id);if(fresh.human_joined_at&&fresh.borrower_joined_at){const connected=await db.execute(sql`UPDATE human_handoffs SET status='connected',updated_at=now() WHERE id=${id} AND status IN ('accepted','connecting') RETURNING id`);if(connected.length){await db.update(humanEscalations).set({status:'in_progress',updatedAt:new Date()}).where(eq(humanEscalations.id,row.escalation_id));try{await handoffClient().conferences(String(body.ConferenceSid)).update({announceUrl:handoffUrl(id,'connected-announcement'),announceMethod:'POST'});}catch{await db.execute(sql`UPDATE human_handoffs SET failure_reason='Participants connected; the joining announcement could not be confirmed',updated_at=now() WHERE id=${id} AND status='connected'`);}}}
   }
   if(event==='conference-end'||event==='participant-leave')await db.execute(sql`UPDATE human_handoffs SET status=CASE WHEN status='connected' THEN 'completed' ELSE 'failed' END,updated_at=now() WHERE id=${id}`);
   return c.text('OK');
  }
- if(action==='borrower-status'){if(row.borrower_call_sid&&body.CallSid!==row.borrower_call_sid)return c.text('Call mismatch',403);if(['busy','no-answer','failed','canceled','completed'].includes(body.CallStatus)&&!['connected','completed','cancelled'].includes(row.status)){await db.execute(sql`UPDATE human_handoffs SET status='failed',failure_reason='Borrower telephone leg did not connect',updated_at=now() WHERE id=${id}`);if(row.human_call_sid)await handoffClient().calls(row.human_call_sid).update({status:'completed'}).catch(()=>{});}return c.text('OK');}
+ if(action==='borrower-connect'||action==='borrower-status'){
+  const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,row.conversation_session_id)});
+  const phone=session?.phoneNumberId?await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)}):null;
+  if(!row.borrower_call_sid){
+   const expected=session&&humanAudioMode(session)==='browser'?`client:${browserIdentity(session.id)}`:phone?.phoneE164;
+   if(body.To!==expected||body.From!==config.TWILIO_VOICE_NUMBER||!['accepted','connecting'].includes(row.status))return c.text('Call target mismatch',403);
+   const bound=await db.execute(sql`UPDATE human_handoffs SET borrower_call_sid=${String(body.CallSid)} WHERE id=${id} AND borrower_call_sid IS NULL RETURNING id`);
+   if(!bound.length&&(await getHandoff(id)).borrower_call_sid!==body.CallSid)return c.text('Call mismatch',403);row.borrower_call_sid=String(body.CallSid);
+  }
+  if(body.CallSid!==row.borrower_call_sid)return c.text('Call mismatch',403);
+  if(action==='borrower-connect'){
+   const stops=session?.loanId?await db.query.dncRecords.findMany({where:(d,{and,eq})=>and(eq(d.loanId,session.loanId!),eq(d.isActive,true))}):[];
+   if(!['accepted','connecting','connected'].includes(row.status)||!phone?.isActive||phone.dnc||stops.some(d=>['account','both'].includes(d.scope)||d.phoneNumberId===phone.id)){response.hangup();return c.body(response.toString(),200,{'Content-Type':'text/xml'});}
+   return c.body(conferenceXml(id,'borrower'),200,{'Content-Type':'text/xml'});
+  }
+  if(['busy','no-answer','failed','canceled','completed'].includes(body.CallStatus)&&!['connected','completed','cancelled'].includes(row.status)){await db.execute(sql`UPDATE human_handoffs SET status='failed',failure_reason='Borrower audio leg did not connect',updated_at=now() WHERE id=${id}`);if(row.human_call_sid)await handoffClient().calls(row.human_call_sid).update({status:'completed'}).catch(()=>{});}return c.text('OK');
+ }
  if(!row.human_call_sid&&['offer','staff-status'].includes(action)){const contact=await db.query.qaEscalationRecipients.findFirst({where:(r,{eq})=>eq(r.id,row.contact_id)});if(body.To!==contact?.phoneE164||body.From!==config.TWILIO_VOICE_NUMBER)return c.text('Call target mismatch',403);await db.execute(sql`UPDATE human_handoffs SET human_call_sid=${String(body.CallSid)} WHERE id=${id} AND human_call_sid IS NULL`);row.human_call_sid=String(body.CallSid);}
  if(row.human_call_sid&&body.CallSid!==row.human_call_sid)return c.text('Call mismatch',403);
  if(action==='offer'){
@@ -70,8 +122,12 @@ handoffWebhooks.post('/:id/:action',async c=>{
    if(row.borrower_call_sid){
     try{const client=handoffClient();const caller=await client.calls(row.borrower_call_sid).fetch();if(caller.accountSid!==config.TWILIO_ACCOUNT_SID||caller.status!=='in-progress')throw new Error('Caller unavailable');await client.calls(row.borrower_call_sid).update({twiml:conferenceXml(id,'borrower')});await db.execute(sql`UPDATE human_handoffs SET status='connecting',updated_at=now() WHERE id=${id} AND status='accepted'`);}
     catch{await db.execute(sql`UPDATE human_handoffs SET status='failed',failure_reason='Borrower connection could not join the conference',updated_at=now() WHERE id=${id}`);response.say('The borrower could not be connected.');response.hangup();return c.body(response.toString(),200,{'Content-Type':'text/xml'});}
+   }else if(humanAudioMode(currentSession)==='phone'){
+    response.say('Thank you. Please hold while we connect the borrower.');
+    response.dial({timeLimit:1800}).conference({participantLabel:'staff',startConferenceOnEnter:false,endConferenceOnExit:true,beep:false,maxParticipants:2,record:'do-not-record',statusCallback:handoffUrl(id,'conference-status'),statusCallbackMethod:'POST',statusCallbackEvent:['start','end','join','leave']},`servicing-${id}`);
+    return c.body(response.toString(),200,{'Content-Type':'text/xml'});
    }else{
-    try{const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,row.conversation_session_id)});const phone=session?.phoneNumberId?await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)}):null;if(!phone?.isActive||phone.dnc)throw new Error('Caller unavailable');const caller=await handoffClient().calls.create({from:config.TWILIO_VOICE_NUMBER,to:`client:${browserIdentity(session!.id)}`,twiml:conferenceXml(id,'borrower'),timeout:25,statusCallback:handoffUrl(id,'borrower-status'),statusCallbackMethod:'POST',statusCallbackEvent:['completed']});await db.execute(sql`UPDATE human_handoffs SET borrower_call_sid=${caller.sid},status='connecting',updated_at=now() WHERE id=${id}`);}
+    try{const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,row.conversation_session_id)});const phone=session?.phoneNumberId?await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)}):null;if(!phone?.isActive||phone.dnc)throw new Error('Caller unavailable');const caller=await handoffClient().calls.create({from:config.TWILIO_VOICE_NUMBER,to:`client:${browserIdentity(session!.id)}`,url:handoffUrl(id,'borrower-connect'),method:'POST',timeout:25,statusCallback:handoffUrl(id,'borrower-status'),statusCallbackMethod:'POST',statusCallbackEvent:['completed']});const saved=await db.execute(sql`UPDATE human_handoffs SET borrower_call_sid=${caller.sid},status=CASE WHEN status='connected' THEN 'connected' ELSE 'connecting' END,updated_at=now() WHERE id=${id} AND status IN ('accepted','connecting','connected') RETURNING id`);if(!saved.length)await handoffClient().calls(caller.sid).update({status:'completed'});}
     catch{await db.execute(sql`UPDATE human_handoffs SET status='failed',failure_reason='Borrower telephone connection could not be started',updated_at=now() WHERE id=${id}`);response.say('The borrower could not be connected.');response.hangup();return c.body(response.toString(),200,{'Content-Type':'text/xml'});}
    }
    return c.body(conferenceXml(id,'staff'),200,{'Content-Type':'text/xml'});

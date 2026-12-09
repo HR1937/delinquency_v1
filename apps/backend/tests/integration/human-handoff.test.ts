@@ -12,7 +12,7 @@ import {TelephoneDestinationPolicy} from '../../src/providers/twilio/TelephoneDe
 import {VapiClient} from '../../src/providers/vapi/VapiClient';
 import {updateCallback} from '../../src/domain/campaigns/CallbackLifecycle';
 let loan:any,borrower:any,phone:any,camp:any,staff:any,self:any,old:any;const extraStaff:any[]=[];
-const created:any[]=[],updates:any[]=[],sessions:any[]=[];let client:any;
+const created:any[]=[],updates:any[]=[],sessions:any[]=[],announcements:any[]=[];let client:any;
 const makeSession=async(transport='BROWSER_WEBRTC')=>{const [s]=await db.insert(conversationSessions).values({sessionId:`BROWSER-HANDOFF-${crypto.randomUUID()}`,loanId:loan.id,borrowerId:borrower.id,phoneNumberId:phone.id,campaignId:camp.id,sourceProvenance:'browser_account_test',transportType:transport,vapiCallId:transport==='PSTN'?'fixture-vapi-phone':null,participantContext:{browserNameVerified:true,recordingConsent:true,browserAudioReadyAt:new Date().toISOString()}}).returning();sessions.push(s);return s;};
 const signed=async(id:string,action:string,values:any,valid=true)=>{const params={AccountSid:config.TWILIO_ACCOUNT_SID,...values};const url=`${new URL(config.PUBLIC_BASE_URL).origin}/api/v1/webhooks/handoff/${id}/${action}`;const signature=twilio.getExpectedTwilioSignature(config.TWILIO_AUTH_TOKEN,url,params);return app.request(new Request(`http://localhost/api/v1/webhooks/handoff/${id}/${action}`,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','x-twilio-signature':valid?signature:'invalid'},body:new URLSearchParams(params).toString()}));};
 const finish=async(id:string)=>{await db.execute(sql`UPDATE human_handoffs SET status='completed' WHERE id=${id}`);};
@@ -20,7 +20,7 @@ beforeAll(async()=>{
  assertDisposableTestDatabase();old={browserKey:process.env.TWILIO_BROWSER_API_KEY,browserSecret:process.env.TWILIO_BROWSER_API_SECRET,sid:config.TWILIO_ACCOUNT_SID,token:config.TWILIO_AUTH_TOKEN,number:config.TWILIO_VOICE_NUMBER,provider:humanProvider.client,check:TelephoneDestinationPolicy.check,getCall:VapiClient.getCall};
  process.env.TWILIO_BROWSER_API_KEY='SK'+'1'.repeat(32);process.env.TWILIO_BROWSER_API_SECRET='isolated-fixture-key-secret';
  config.TWILIO_ACCOUNT_SID='AC'+'1'.repeat(32);config.TWILIO_AUTH_TOKEN='isolated-handoff-signature';config.TWILIO_VOICE_NUMBER='+12025550101';
- const calls=Object.assign((sid:string)=>({fetch:async()=>({accountSid:config.TWILIO_ACCOUNT_SID,status:'in-progress'}),update:async(data:any)=>{updates.push({sid,data});return {sid};}}),{create:async(data:any)=>{created.push(data);return {sid:'CA'+String(created.length).padStart(32,'0')};}});client={calls};humanProvider.client=()=>client;
+ const calls=Object.assign((sid:string)=>({fetch:async()=>({accountSid:config.TWILIO_ACCOUNT_SID,status:'in-progress'}),update:async(data:any)=>{updates.push({sid,data});return {sid};}}),{create:async(data:any)=>{created.push(data);return {sid:'CA'+String(created.length).padStart(32,'0')};}});client={calls,conferences:(sid:string)=>({update:async(data:any)=>{announcements.push({sid,...data});return {sid};}})};humanProvider.client=()=>client;
  TelephoneDestinationPolicy.check=async()=>({permitted:true,verificationRequired:true,accountType:'Trial',code:'FIXTURE_APPROVED',message:'Mocked provider check; no real call',checkedAt:new Date().toISOString()});
  VapiClient.getCall=async()=>({ok:true,data:{status:'in-progress',phoneCallProvider:'twilio',phoneCallProviderId:'CA'+'9'.repeat(32)}});
  [camp]=await db.insert(campaigns).values({name:`Handoff fixture ${crypto.randomUUID()}`,recordPurpose:'browser_test',status:'ready'}).returning();
@@ -62,6 +62,9 @@ test('staff ring is idempotent; acceptance calls the borrower once; both legs mu
  const event={FriendlyName:`servicing-${row.id}`,ConferenceSid:'CF'+'a'.repeat(32),StatusCallbackEvent:'participant-join'};
  await signed(row.id,'conference-status',{...event,CallSid:row.human_call_sid});expect((await getHandoff(row.id)).status).toBe('connecting');
  await signed(row.id,'conference-status',{...event,CallSid:row.borrower_call_sid});expect((await getHandoff(row.id)).status).toBe('connected');
+ const announced=announcements.length;expect(announcements.at(-1).announceUrl).toContain('connected-announcement');
+ await signed(row.id,'conference-status',{...event,CallSid:row.borrower_call_sid});expect(announcements.length).toBe(announced);
+ const joinedMessage=await signed(row.id,'connected-announcement',{});expect(await joinedMessage.text()).toContain('automated assistant has left');
  await signed(row.id,'conference-status',{...event,StatusCallbackEvent:'conference-end',CallSid:row.borrower_call_sid});expect((await getHandoff(row.id)).status).toBe('completed');
 });
 test('decline and no answer do not dial the borrower or claim connection',async()=>{
@@ -163,6 +166,56 @@ test('browser routes to matching account phone, while telephone calls exclude th
 test('browser token is scoped to this session and grants incoming audio only',()=>{
  const id=crypto.randomUUID(),token=browserVoiceToken(id),payload=JSON.parse(Buffer.from(token.split('.')[1],'base64url').toString());
  expect(payload.grants.identity).toBe(browserIdentity(id));expect(payload.grants.voice.incoming.allow).toBe(true);expect(payload.grants.voice.outgoing).toBeUndefined();expect(payload.exp-payload.iat).toBe(3600);
+});
+
+const chooseAudio=(id:string,audioMode:string)=>app.request(new Request(`http://localhost/api/v1/handoffs/sessions/${id}/audio-mode`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({audioMode})}));
+const phoneReady=(id:string)=>app.request(new Request(`http://localhost/api/v1/handoffs/${id}/phone-ready`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}));
+test('UI phone choice needs no browser key, excludes the borrower number, waits for helper acceptance and AI release, and never redials',async()=>{
+ const s=await makeSession(),before=created.length,key=process.env.TWILIO_BROWSER_API_KEY,secret=process.env.TWILIO_BROWSER_API_SECRET;
+ await db.update(qaEscalationRecipients).set({handoffEnabled:true}).where(eq(qaEscalationRecipients.id,self.id));
+ try{
+  delete process.env.TWILIO_BROWSER_API_KEY;delete process.env.TWILIO_BROWSER_API_SECRET;
+  expect((await chooseAudio(s.id,'phone')).status).toBe(200);
+  const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Phone continuation'),row=await getHandoff(result.id!);
+  expect(row.contact_id).not.toBe(self.id);expect(created.length).toBe(before+1);
+  expect((await chooseAudio(s.id,'browser')).status).toBe(409);
+  await phoneReady(row.id);expect(created.length).toBe(before+1);
+  await signed(row.id,'accept',{CallSid:row.human_call_sid,Digits:'1'});expect((await getHandoff(row.id)).status).toBe('accepted');expect(created.length).toBe(before+1);
+  // Simulates the UI awaiting Vapi stop before acknowledging phone-ready.
+  await db.update(conversationSessions).set({endedAt:new Date()}).where(eq(conversationSessions.id,s.id));
+  const concurrent=await Promise.all([phoneReady(row.id),phoneReady(row.id)]);expect(concurrent.every(r=>r.status===200)).toBe(true);expect(created.length).toBe(before+2);expect(created.at(-1).to).toBe(phone.phoneE164);
+  await phoneReady(row.id);await signed(row.id,'accept',{CallSid:row.human_call_sid,Digits:'1'});expect(created.length).toBe(before+2);
+  await cancelHandoff(await getHandoff(row.id));
+ }finally{process.env.TWILIO_BROWSER_API_KEY=key;process.env.TWILIO_BROWSER_API_SECRET=secret;await db.update(qaEscalationRecipients).set({handoffEnabled:false}).where(eq(qaEscalationRecipients.id,self.id));}
+});
+test('phone continuation refuses an unapproved borrower destination before ringing any helper',async()=>{
+ const s=await makeSession(),before=created.length,check=TelephoneDestinationPolicy.check;
+ await chooseAudio(s.id,'phone');TelephoneDestinationPolicy.check=async number=>({...await check(number),permitted:number!==phone.phoneE164});
+ try{const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Blocked phone');expect(result.code).toBe('BORROWER_DESTINATION_NOT_APPROVED');expect(created.length).toBe(before);}
+ finally{TelephoneDestinationPolicy.check=check;}
+});
+test('audio mode rejects invalid/PSTN changes and browser mode never authorizes a borrower phone call',async()=>{
+ const browser=await makeSession(),pstn=await makeSession('PSTN');expect((await chooseAudio(browser.id,'invented')).status).toBe(422);expect((await chooseAudio(pstn.id,'phone')).status).toBe(409);
+ const result=await startHumanHandoff(browser.id,'HUMAN_REQUESTED','Browser fixture');const before=created.length;
+ expect((await phoneReady(result.id!)).status).toBe(409);expect(created.length).toBe(before);await cancelHandoff(await getHandoff(result.id!));
+});
+test('switching back to browser clears stale audio readiness before any helper can be rung',async()=>{
+ const s=await makeSession(),before=created.length;await chooseAudio(s.id,'phone');await chooseAudio(s.id,'browser');
+ const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Fresh browser required');expect(result.code).toBe('BROWSER_AUDIO_NOT_READY');expect(created.length).toBe(before);
+});
+test('borrower phone callbacks are signed and bound to the actual leg; no-answer closes the waiting helper',async()=>{
+ const s=await makeSession();await chooseAudio(s.id,'phone');const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Phone callback evidence');let row=await getHandoff(result.id!);
+ await signed(row.id,'accept',{CallSid:row.human_call_sid,Digits:'1'});await phoneReady(row.id);row=await getHandoff(row.id);
+ expect((await signed(row.id,'borrower-connect',{CallSid:row.borrower_call_sid},false)).status).toBe(401);
+ expect((await signed(row.id,'borrower-connect',{CallSid:'CA'+'e'.repeat(32)})).status).toBe(403);
+ expect(await (await signed(row.id,'borrower-connect',{CallSid:row.borrower_call_sid})).text()).toContain('<Conference');
+ await signed(row.id,'borrower-status',{CallSid:row.borrower_call_sid,CallStatus:'no-answer'});expect((await getHandoff(row.id)).status).toBe('failed');expect(updates.some(u=>u.sid===row.human_call_sid&&u.data.status==='completed')).toBe(true);
+});
+test('a new borrower suppression after staff acceptance blocks phone continuation',async()=>{
+ const s=await makeSession();await chooseAudio(s.id,'phone');const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Recheck suppression');let row=await getHandoff(result.id!);
+ await signed(row.id,'accept',{CallSid:row.human_call_sid,Digits:'1'});const before=created.length;await db.update(phoneNumbers).set({dnc:true}).where(eq(phoneNumbers.id,phone.id));
+ try{expect((await phoneReady(row.id)).status).toBe(409);expect(created.length).toBe(before);expect((await getHandoff(row.id)).status).toBe('cancelled');}
+ finally{await db.update(phoneNumbers).set({dnc:false}).where(eq(phoneNumbers.id,phone.id));}
 });
 
 test('conversation history remains ongoing for the human leg after the AI transport ends',async()=>{

@@ -29,6 +29,7 @@ export function candidateStaff(staff:any[],borrowerNumber:string,at=new Date(),d
 export async function getHandoff(id:string){return (await db.execute(sql`SELECT * FROM human_handoffs WHERE id=${id}`))[0] as any;}
 export function handoffView(row:any){return row?{id:row.id,status:row.status,contactId:row.contact_id,expiresAt:row.expires_at,reason:row.failure_reason||null}:null;}
 export async function latestHandoff(sessionId:string){return (await db.execute(sql`SELECT * FROM human_handoffs WHERE conversation_session_id=${sessionId} ORDER BY created_at DESC LIMIT 1`))[0] as any;}
+export const humanAudioMode=(session:any):'browser'|'phone'=>session.transportType==='PSTN'||session.participantContext?.humanAudioMode==='phone'?'phone':'browser';
 
 /** Ringing a person is not a successful transfer. Connection requires accepted staff + both conference legs. */
 export async function startHumanHandoff(sessionId:string,reason:string,notes:string,clientOverride?:any,phoneBridgeConsent=false){
@@ -37,7 +38,11 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
  const existing=await latestHandoff(session.id);if(existing)return {success:!['failed','unavailable','cancelled','declined','unconfirmed'].includes(existing.status),...handoffView(existing),message:'Existing transfer request retained; no duplicate staff call was made.'};
  const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});if(!phone)throw new Error('Conversation contact missing.');
  if(!config.TWILIO_VOICE_NUMBER||!config.TWILIO_ACCOUNT_SID||!config.TWILIO_AUTH_TOKEN)throw new Error('Telephone integration is not configured.');
- if(session.transportType!=='PSTN'){
+ if(session.transportType!=='PSTN'&&humanAudioMode(session)==='phone'){
+  if(session.participantContext?.humanPhoneConsent!==true)return {success:false,code:'PHONE_CONTINUATION_NOT_AUTHORIZED',status:'unavailable',message:'Choose phone continuation in the conversation workspace before a borrower phone call can be made.'};
+  if(!(await TelephoneDestinationPolicy.check(phone.phoneE164,clientOverride)).permitted)return {success:false,code:'BORROWER_DESTINATION_NOT_APPROVED',status:'unavailable',message:'The borrower telephone destination is not approved by the provider. Nobody was called.'};
+ }
+ if(humanAudioMode(session)==='browser'){
   if(!browserBridgeConfigured())return {success:false,status:'unavailable',code:'BROWSER_AUDIO_NOT_CONFIGURED',message:'The browser-to-phone audio bridge is not configured. Nobody was called. Do not claim the borrower number is busy or offer to call that same number twice.'};
   const ready=(session.participantContext as any)?.browserAudioReadyAt;
   if(!ready||Date.now()-Date.parse(ready)>3600000)return {success:false,status:'unavailable',code:'BROWSER_AUDIO_NOT_READY',message:'Representative browser audio is not connected yet. Ask the operator to enable representative audio in the conversation workspace. Nobody was called.'};
@@ -50,10 +55,11 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
   borrowerCallSid=call.data.phoneCallProviderId;
  }
  const roster=await db.query.qaEscalationRecipients.findMany();
- const candidates=candidateStaff(roster,phone.phoneE164,new Date(),0,session.transportType==='PSTN');
+ const candidates=candidateStaff(roster,phone.phoneE164,new Date(),0,humanAudioMode(session)==='phone');
  const eligible=[];for(const contact of candidates){if((await TelephoneDestinationPolicy.check(contact.phoneE164,clientOverride)).permitted)eligible.push(contact);}
  const reserved=await db.transaction(async tx=>{
-  await tx.execute(sql`SELECT id FROM conversation_sessions WHERE id=${session.id} FOR UPDATE`);
+  const locked=(await tx.execute(sql`SELECT * FROM conversation_sessions WHERE id=${session.id} FOR UPDATE`))[0] as any;
+  if(locked.ended_at||humanAudioMode({...session,participantContext:locked.participant_context})!==humanAudioMode(session))throw new Error('Conversation or transfer audio choice changed; please retry.');
   const duplicate=(await tx.execute(sql`SELECT * FROM human_handoffs WHERE conversation_session_id=${session.id}`))[0];if(duplicate)return {duplicate};
   const [review]=await tx.insert(humanEscalations).values({loanId:session.loanId!,conversationSessionId:session.id,reason,priority:escalationPriority(reason),notes:sanitizeText(notes)}).returning();
   for(const contact of eligible){
@@ -151,7 +157,7 @@ export async function advanceHumanQueue(previous:any){
  const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});
  if(!phone?.isActive||phone.dnc)return false;
  const stops=await db.query.dncRecords.findMany({where:(d,{and,eq})=>and(eq(d.loanId,session.loanId!),eq(d.isActive,true))});if(stops.some(d=>['account','both'].includes(d.scope)||d.phoneNumberId===phone.id))return false;
- const roster=candidateStaff(await db.query.qaEscalationRecipients.findMany(),phone.phoneE164,new Date(),0,session.transportType==='PSTN');
+ const roster=candidateStaff(await db.query.qaEscalationRecipients.findMany(),phone.phoneE164,new Date(),0,humanAudioMode(session)==='phone');
  const tried=new Set([...(previous.attempted_contact_ids||[]),previous.contact_id]);
  for(const contact of roster.filter(c=>!tried.has(c.id))){
   if(!(await TelephoneDestinationPolicy.check(contact.phoneE164)).permitted)continue;
