@@ -4,13 +4,16 @@ import { conversationSessions, ptpCommitments, servicingOutbox, stateChangeLog, 
 import { eq, sql } from 'drizzle-orm';
 import { sanitizePayload, sanitizeText } from '../../utils/sanitizer';
 import { isReferenceAccount,isBrowserTestAccount } from '../accounts/RecordProvenance';
+import {localDate} from '../accounts/ServicingClock';
 
 export async function saveBrowserOutcome(sessionId:string, disposition:string, rawOutcome:Record<string,any>, notes:string) {
   const outcome=sanitizePayload(rawOutcome);
   const hasAmount=outcome.ptpAmount!==undefined&&outcome.ptpAmount!==null;
   const hasDate=outcome.ptpDate!==undefined&&outcome.ptpDate!==null;
+  if(hasAmount&&!['number','string'].includes(typeof outcome.ptpAmount))throw new Error('Promise amount must be a numeric currency value.');
   if(hasAmount!==hasDate)throw new Error('A promise to pay requires both its actual amount and promised date.');
-  if(hasAmount&&(!Number.isFinite(Number(outcome.ptpAmount))||Number(outcome.ptpAmount)<=0||!/^\d{4}-\d{2}-\d{2}$/.test(outcome.ptpDate)||!Number.isFinite(Date.parse(outcome.ptpDate))||new Date(outcome.ptpDate).toISOString().slice(0,10)!==outcome.ptpDate))throw new Error('Use a positive promise amount and a valid YYYY-MM-DD promised date.');
+  if(hasAmount&&(!Number.isFinite(Number(outcome.ptpAmount))||Number(outcome.ptpAmount)<=0||Math.abs(Number(outcome.ptpAmount)*100-Math.round(Number(outcome.ptpAmount)*100))>0.000001||!/^\d{4}-\d{2}-\d{2}$/.test(outcome.ptpDate)||!Number.isFinite(Date.parse(outcome.ptpDate))||new Date(outcome.ptpDate).toISOString().slice(0,10)!==outcome.ptpDate))throw new Error('Use a positive promise amount with at most two decimal places and a valid YYYY-MM-DD promised date.');
+  if(outcome.promiseWithdrawn===true&&hasAmount)throw new Error('A withdrawn promise cannot also contain a new promise amount/date. Clarify the latest intention.');
   // A voice statement is not an external payment confirmation.
   if(outcome.paymentConfirmed===true){outcome.paymentConfirmed=false;outcome.paymentConfirmationSource='borrower_reported_unconfirmed';}
   return db.transaction(async tx=>{
@@ -26,7 +29,6 @@ export async function saveBrowserOutcome(sessionId:string, disposition:string, r
     if(disposition.startsWith('NO_RPC_'))outcome.rpc=false;
     else if(disposition.startsWith('RPC_')&&(session.participantContext as any)?.browserNameVerified===true)outcome.rpc=true;
     const telephoneAttemptId=(session.participantContext as any)?.authorizedTelephoneAttemptId;
-    if(session.transportType==='PSTN'&&telephoneAttemptId)await tx.update(callAttempts).set({disposition,isRightPartyContact:outcome.rpc===true,identityVerificationMethod:'temporary_name_only',identityVerificationStatus:(session.participantContext as any)?.browserNameVerified?'verified_name_only':'not_verified',identityVerificationAttempts:Number((session.participantContext as any)?.nameVerificationAttempts||0),structuredOutcome:outcome,updatedAt:new Date()}).where(eq(callAttempts.id,telephoneAttemptId));
     if(session.sourceProvenance==='browser_account_test'&&!(session.participantContext as any)?.browserNameVerified&&hasAmount)throw new Error('Identity must be confirmed before recording a payment promise.');
     const loan=await tx.query.loans.findFirst({where:(l,{eq})=>eq(l.id,session.loanId!)});
     if(!loan||isReferenceAccount(loan)&&!isBrowserTestAccount(loan))throw new Error('Reference records cannot receive operational servicing outcomes.');
@@ -46,16 +48,27 @@ export async function saveBrowserOutcome(sessionId:string, disposition:string, r
       if(!prior)await tx.insert(humanEscalations).values({conversationSessionId:session.id,loanId:session.loanId,reason:dispute?'DISPUTE_RESEARCH':legal?'LEGAL_ROUTE':scra?'SCRA_PROTECTED':disposition==='RPC_SAFETY_ESCALATED'?'SAFETY_ESCALATION':outcome.escalationReason||'HARDSHIP_LOSS_MITIGATION',priority:disposition==='RPC_SAFETY_ESCALATED'?1:3,notes:sanitizeText(`${prefix} ${notes}`)});
     }
     const receipt=browserReceipt({...session,dispositionNotes:notes},Array.isArray(session.transcript)?session.transcript:[],disposition);
-    await tx.update(conversationSessions).set({summary:session.summarySource==='vapi_structured_output'?session.summary:receipt.summary,summarySource:session.summarySource==='vapi_structured_output'?session.summarySource:'local_receipt',structuredDisposition:disposition,structuredOutcome:outcome,dispositionNotes:sanitizeText(notes),updatedAt:new Date()}).where(eq(conversationSessions.id,session.id));
     let commitmentId:string|null=null;
+    const prior=await tx.query.ptpCommitments.findFirst({where:(p,{eq})=>eq(p.conversationSessionId,session.id)});
+    const confirmed=!!prior?.paymentConfirmedAt||['paid','fulfilled'].includes(prior?.status||'');
+    if((hasAmount||outcome.promiseWithdrawn===true)&&confirmed)throw new Error('A payment-confirmed commitment requires an explicit correction workflow; do not rewrite it.');
+    if(disposition==='RPC_PROMISE_TO_PAY'&&(outcome.promiseWithdrawn===true||!hasAmount&&!['pending','overdue_review'].includes(prior?.status||'')))throw new Error('A promise-to-pay outcome requires an actual active commitment; a withdrawn promise is not active.');
     if(hasAmount){
-      const prior=await tx.query.ptpCommitments.findFirst({where:(p,{eq})=>eq(p.conversationSessionId,session.id)});
       const phone=session.phoneNumberId?await tx.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)}):null;
-      const values={amount:Number(outcome.ptpAmount).toFixed(2),promisedDate:outcome.ptpDate,promisedTimezoneIana:loan.servicingTimezone||phone?.timezoneIana,updatedAt:new Date()};
+      const zone=loan.servicingTimezone||phone?.timezoneIana;if(!zone)throw new Error('Confirm the account timezone before recording a promise date.');
+      if(outcome.ptpDate<localDate(new Date(),zone))throw new Error('The submitted promise date is in the past in the account timezone. Resolve the agreed date before saving.');
+      const values={amount:Number(outcome.ptpAmount).toFixed(2),promisedDate:outcome.ptpDate,promisedTimezoneIana:zone,status:'pending',updatedAt:new Date()};
       const [saved]=prior?await tx.update(ptpCommitments).set(values).where(eq(ptpCommitments.id,prior.id)).returning():await tx.insert(ptpCommitments).values({...values,loanId:session.loanId,conversationSessionId:session.id,callAttemptId:null,status:'pending'}).returning();
       commitmentId=saved.id;
       await tx.insert(stateChangeLog).values({loanId:session.loanId,sessionId:session.sessionId,fieldName:'browser_promise_to_pay_recorded',previousValue:prior||null,newValue:{commitmentId,amount:values.amount,promisedDate:values.promisedDate,status:saved.status},changedBy:'vapi_provider_assistant'});
+    }else if(outcome.promiseWithdrawn===true){
+      if(prior&&['pending','overdue_review'].includes(prior.status)){await tx.update(ptpCommitments).set({status:'cancelled',updatedAt:new Date()}).where(eq(ptpCommitments.id,prior.id));await tx.insert(stateChangeLog).values({loanId:session.loanId,sessionId:session.sessionId,fieldName:'promise_withdrawn',previousValue:{commitmentId:prior.id,status:prior.status},newValue:{commitmentId:prior.id,status:'cancelled'},reason:notes,changedBy:'vapi_provider_assistant'});}
+      outcome.ptpAmount=null;outcome.ptpDate=null;
+    }else if(prior&&['pending','overdue_review'].includes(prior.status)){
+      commitmentId=prior.id;outcome.ptpAmount=Number(prior.amount);outcome.ptpDate=prior.promisedDate;
     }
+    await tx.update(conversationSessions).set({summary:session.summarySource==='vapi_structured_output'?session.summary:receipt.summary,summarySource:session.summarySource==='vapi_structured_output'?session.summarySource:'local_receipt',structuredDisposition:disposition,structuredOutcome:outcome,dispositionNotes:sanitizeText(notes),updatedAt:new Date()}).where(eq(conversationSessions.id,session.id));
+    if(session.transportType==='PSTN'&&telephoneAttemptId)await tx.update(callAttempts).set({disposition,isRightPartyContact:outcome.rpc===true,identityVerificationMethod:'temporary_name_only',identityVerificationStatus:(session.participantContext as any)?.browserNameVerified?'verified_name_only':'not_verified',identityVerificationAttempts:Number((session.participantContext as any)?.nameVerificationAttempts||0),structuredOutcome:outcome,updatedAt:new Date()}).where(eq(callAttempts.id,telephoneAttemptId));
     const payload={conversationId:session.id,sessionId:session.sessionId,channel:session.transportType==='PSTN'?'telephone':'browser',loanId:session.loanId,borrowerId:session.borrowerId,campaignId:session.campaignId,disposition,outcome,commitmentId,toolRecordedAt:new Date().toISOString()};
     const priorOutbox=await tx.query.servicingOutbox.findFirst({where:(o,{eq})=>eq(o.conversationSessionId,session.id)});
     if(priorOutbox?.deliveryStatus==='synced_external')throw new Error('An externally acknowledged outcome requires an explicit correction workflow.');

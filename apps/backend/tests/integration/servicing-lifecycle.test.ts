@@ -170,3 +170,32 @@ test('an already running callback cannot be cancelled or silently replaced',asyn
  expect((await tool(s,'cancel-callback',{confirmed:true})).success).toBe(false);expect((await tool(s,'schedule-callback',{scheduledDatetime:callbackTime(18),timezone:'Asia/Kolkata'})).success).toBe(false);
  expect((await db.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,first.callbackId)}))?.status).toBe('scheduled');
 });
+test('a promise survives omitted fields, is revised in place, and can be explicitly withdrawn',async()=>{
+ const s=await makeSession(),today=localDate(new Date(),'Asia/Kolkata');
+ const first=await tool(s,'log-disposition',{disposition:'RPC_PROMISE_TO_PAY',structuredOutcome:{ptpAmount:50,ptpDate:today}});expect(first.success).toBe(true);
+ const revised=await tool(s,'log-disposition',{disposition:'RPC_PROMISE_TO_PAY',structuredOutcome:{ptpAmount:35,ptpDate:today}});expect(revised.commitmentId).toBe(first.commitmentId);
+ const closing=await tool(s,'log-disposition',{disposition:'RPC_NO_RESOLUTION',notes:'Borrower ended with no further questions.'});expect(closing.commitmentId).toBe(first.commitmentId);
+ let saved=await db.query.conversationSessions.findFirst({where:(c,{eq})=>eq(c.id,s.id)});expect((saved?.structuredOutcome as any).ptpAmount).toBe(35);
+ expect((await tool(s,'log-disposition',{disposition:'RPC_NO_RESOLUTION',structuredOutcome:{promiseWithdrawn:true},notes:'Borrower explicitly withdrew the promise.'})).success).toBe(true);
+ expect((await db.query.ptpCommitments.findFirst({where:(p,{eq})=>eq(p.id,first.commitmentId)}))?.status).toBe('cancelled');
+ saved=await db.query.conversationSessions.findFirst({where:(c,{eq})=>eq(c.id,s.id)});expect((saved?.structuredOutcome as any).ptpAmount).toBeNull();
+ const outbox=await db.query.servicingOutbox.findFirst({where:(o,{eq})=>eq(o.conversationSessionId,s.id)});expect((outbox?.payload as any).commitmentId).toBeNull();expect((outbox?.payload as any).outcome.promiseWithdrawn).toBe(true);
+ expect((await tool(s,'log-disposition',{disposition:'RPC_PROMISE_TO_PAY'})).success).toBe(false);
+});
+test('past or fractional-cent promises and contradictory withdrawal terms cannot be saved',async()=>{
+ const s=await makeSession(),today=localDate(new Date(),'Asia/Kolkata'),yesterday=localDate(new Date(Date.now()-86400000),'Asia/Kolkata');
+ for(const structuredOutcome of [{ptpAmount:10,ptpDate:yesterday},{ptpAmount:10.001,ptpDate:today},{ptpAmount:true,ptpDate:today},{promiseWithdrawn:true,ptpAmount:10,ptpDate:today}])expect((await tool(s,'log-disposition',{disposition:'RPC_PROMISE_TO_PAY',structuredOutcome})).success).toBe(false);
+ expect((await db.query.ptpCommitments.findMany({where:(p,{eq})=>eq(p.conversationSessionId,s.id)})).length).toBe(0);
+});
+test('promise dates use the account calendar and paid commitments cannot be silently rewritten',async()=>{
+ const s=await makeSession();await db.update(loans).set({servicingTimezone:'America/Adak'}).where(eq(loans.id,loan.id));
+ try{const first=await tool(s,'log-disposition',{disposition:'RPC_PROMISE_TO_PAY',structuredOutcome:{ptpAmount:20,ptpDate:localDate(new Date(),'America/Adak')}});expect(first.success).toBe(true);
+ await db.update(ptpCommitments).set({status:'fulfilled',paymentConfirmedAt:new Date()}).where(eq(ptpCommitments.id,first.commitmentId));
+ expect((await tool(s,'log-disposition',{disposition:'RPC_NO_RESOLUTION',structuredOutcome:{promiseWithdrawn:true}})).success).toBe(false);
+ expect((await db.query.ptpCommitments.findFirst({where:(p,{eq})=>eq(p.id,first.commitmentId)}))?.status).toBe('fulfilled');
+ }finally{await db.update(loans).set({servicingTimezone:'Asia/Kolkata'}).where(eq(loans.id,loan.id));}
+});
+test('provider timeout does not resend an uncertain SMS when the tool is retried',async()=>{
+ const s=await makeSession();let calls=0;const params={loanId:loan.id,phoneId:phone.id,sessionId:s.id,consent:true,amount:10,clientMock:{messages:{create:async()=>{calls++;throw new Error('Mocked provider timeout');}}}};
+ await expect(sendPaymentInformationLink(params)).rejects.toThrow('unconfirmed');const retry=await sendPaymentInformationLink(params);expect(retry.success).toBe(false);expect(retry.status).toBe('unconfirmed');expect(calls).toBe(1);
+});
