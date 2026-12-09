@@ -28,3 +28,10 @@ Updated 8 December 2026. The original Requirements Spec is authoritative; diagra
 | Safety / production | Public console is an explicit owner-requested PoC choice; compliance feeds, qualified legal/language specialist routing, real LOS and production retention controls are not certified. | Never describe mock/unit coverage as live or regulatory certification. |
 
 Evidence is in DIAGRAM_REVIEW_AND_COVERAGE.md and RESUMPTION_PROGRESS_2026-11-26.md. Later entries supersede earlier claims about keeping Vapi muted/connected through human audio. Do not call that a free pause.
+
+## 9 December 2026 — helper briefing and roster
+
+- Browser borrower audio can connect to a helper's real telephone through the existing SDK bridge; a matching account/helper number is allowed because the borrower is not using that telephone. PSTN routing still excludes the borrower's occupied number. No two-phone fallback was introduced.
+- The signed staff offer now privately states the borrower's name and a controlled short reason (payment difficulties, dispute, urgent assistance, specialist assistance, or human assistance). It does not read raw model notes, account identifiers, balances, or the transcript. The helper presses 1 before the two audio legs connect; voicemail/non-acceptance cannot initiate a borrower connection.
+- Owner-requested helper Mummy (ending 7961) added to Neon at routing rank 0, ahead of existing helpers, with an audit entry. No borrower account was created. Twilio's live read-only destination check returned TWILIO_DESTINATION_NOT_VERIFIED for the configured account; priority does not override provider approval.
+- Both backend TWILIO_BROWSER_API_KEY and TWILIO_BROWSER_API_SECRET remain absent. Browser-to-phone transfer cannot be called live-ready until configured and verified. No credentials were created and no paid call/SMS was placed during this task. Existing return-to-AI limitations above remain unchanged.

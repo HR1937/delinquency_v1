@@ -13,6 +13,12 @@ export const handoffClient=()=>humanProvider.client();
 export const handoffBase=()=>new URL(config.PUBLIC_BASE_URL).origin;
 export const handoffUrl=(id:string,action:string)=>`${handoffBase()}/api/v1/webhooks/handoff/${id}/${action}`;
 export function escalationPriority(reason:string){return /SAFETY|DISTRESS/i.test(reason)?1:/LEGAL|DISPUTE|DECEASED|SCRA/i.test(reason)?2:/HARDSHIP|LOSS_MITIGATION/i.test(reason)?3:4;}
+/** Private staff introduction: controlled reasons, never a raw transcript or financial identifiers. */
+export function staffBriefing(name:string,reason:string){
+ const borrower=sanitizeText(name).replace(/[\r\n\t]+/g,' ').replace(/\s+/g,' ').trim().slice(0,120)||'the borrower';
+ const topic=/SAFETY|DISTRESS/i.test(reason)?'urgent personal assistance':/HARDSHIP|LOSS_MITIGATION/i.test(reason)?'help with payment difficulties':/DISPUTE/i.test(reason)?'help with an account dispute':/LEGAL|ATTORNEY|SCRA|DECEASED/i.test(reason)?'specialist account assistance':'assistance from a human representative';
+ return `Mortgage servicing transfer for ${borrower}, who needs ${topic}. The borrower is not connected to you yet. Press 1 to accept the live conversation, or 2 to decline.`;
+}
 export function staffAvailable(staff:any,at:Date,durationMinutes=0){
  return !!staff.isActive&&!!staff.handoffEnabled;
 }

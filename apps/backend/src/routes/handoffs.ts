@@ -6,7 +6,7 @@ import {sql,eq} from 'drizzle-orm';
 import {config} from '../config';
 import {requireOperatorAuth} from '../utils/security';
 import {humanEscalations,conversationSessions} from '../db/schema';
-import {getHandoff,latestHandoff,handoffView,startHumanHandoff,cancelHandoff,conferenceXml,handoffUrl,handoffBase,handoffClient,notifyHandoffFailure,advanceHumanQueue} from '../domain/escalation/HumanHandoff';
+import {getHandoff,latestHandoff,handoffView,startHumanHandoff,cancelHandoff,conferenceXml,handoffUrl,handoffBase,handoffClient,notifyHandoffFailure,advanceHumanQueue,staffBriefing} from '../domain/escalation/HumanHandoff';
 
 export const handoffRoutes=new Hono();handoffRoutes.use('*',requireOperatorAuth);
 handoffRoutes.get('/sessions/:id/browser-token',async c=>{
@@ -51,7 +51,10 @@ handoffWebhooks.post('/:id/:action',async c=>{
  if(action==='offer'){
   if(row.expires_at&&new Date(row.expires_at)<=new Date()||!['ringing','reserved'].includes(row.status)){response.hangup();return c.body(response.toString(),200,{'Content-Type':'text/xml'});}
   const gather=response.gather({input:['dtmf'],numDigits:1,timeout:10,action:handoffUrl(id,'accept'),method:'POST',actionOnEmptyResult:true});
-  gather.say('A borrower is waiting for a servicing representative. Press 1 to accept the live conversation, or 2 to decline.');
+  const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,row.conversation_session_id)});
+  const borrower=session?.borrowerId?await db.query.borrowers.findFirst({where:(b,{eq})=>eq(b.id,session.borrowerId!)}):null;
+  const review=await db.query.humanEscalations.findFirst({where:(e,{eq})=>eq(e.id,row.escalation_id)});
+  gather.say(staffBriefing(borrower?[borrower.firstName,borrower.lastName].filter(Boolean).join(' '):'',review?.reason||'HUMAN_REQUESTED'));
   response.hangup();
  }
  if(action==='accept'){

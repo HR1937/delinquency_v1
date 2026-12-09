@@ -7,7 +7,7 @@ import {config} from '../../src/config';
 import {sql,eq} from 'drizzle-orm';
 import {loans,borrowers,phoneNumbers,campaigns,conversationSessions,qaEscalationRecipients,humanEscalations,stateChangeLog,callbacks,scheduledJobs,servicingOutbox} from '../../src/db/schema';
 import {assertDisposableTestDatabase} from '../test-cleanup';
-import {candidateStaff,staffAvailable,startHumanHandoff,humanProvider,conferenceXml,getHandoff,reserveSpecialist,escalationPriority,cancelHandoff,cancelPendingHandoff,specialistAvailability,servicingClock} from '../../src/domain/escalation/HumanHandoff';
+import {candidateStaff,staffAvailable,startHumanHandoff,humanProvider,conferenceXml,getHandoff,reserveSpecialist,escalationPriority,cancelHandoff,cancelPendingHandoff,specialistAvailability,servicingClock,staffBriefing} from '../../src/domain/escalation/HumanHandoff';
 import {TelephoneDestinationPolicy} from '../../src/providers/twilio/TelephoneDestinationPolicy';
 import {VapiClient} from '../../src/providers/vapi/VapiClient';
 import {updateCallback} from '../../src/domain/campaigns/CallbackLifecycle';
@@ -45,10 +45,18 @@ test('browser audio must be registered before a staff number is called',async()=
  const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Fixture');expect(result.code).toBe('BROWSER_AUDIO_NOT_READY');expect(created.length).toBe(before);
 });
 
+test('private staff briefing is short, XML-safe and does not repeat arbitrary model notes',()=>{
+ const response=new twilio.twiml.VoiceResponse();response.say(staffBriefing('Caller <Hangup/> & Family','HUMAN_REQUESTED: raw account details must not be read'));
+ const xml=response.toString();expect(xml).toContain('&lt;Hangup/&gt;');expect(xml).not.toContain('<Hangup/>');expect(xml).not.toContain('raw account details');
+ expect(staffBriefing('','HUMAN_REQUESTED')).toContain('the borrower');expect(staffBriefing('Caller','DISPUTE_RESEARCH')).toContain('account dispute');
+});
+
 test('staff ring is idempotent; acceptance calls the borrower once; both legs must join before connected',async()=>{
  const s=await makeSession(),before=created.length;const result=await startHumanHandoff(s.id,'HARDSHIP','Fixture hardship',undefined,true);expect(result.status).toBe('ringing');expect(created.length).toBe(before+1);expect(created.at(-1).to).toBe(staff.phoneE164);
  await startHumanHandoff(s.id,'HARDSHIP','Duplicate',undefined,true);expect(created.length).toBe(before+1);
  let row=await getHandoff(result.id!);expect((await signed(row.id,'offer',{CallSid:row.human_call_sid},false)).status).toBe(401);
+ const offer=await signed(row.id,'offer',{CallSid:row.human_call_sid});const briefing=await offer.text();
+ expect(briefing).toContain('Isolated Caller');expect(briefing).toContain('help with payment difficulties');expect(briefing).toContain('Press 1 to accept');expect(briefing).not.toContain('<Conference');expect(created.length).toBe(before+1);
  const acceptance={CallSid:row.human_call_sid,Digits:'1'};const response=await signed(row.id,'accept',acceptance);expect(response.status).toBe(200);expect(await response.text()).toContain('<Conference');expect(created.length).toBe(before+2);expect(created.at(-1).to.startsWith('client:servicing_')).toBe(true);
  await signed(row.id,'accept',acceptance);expect(created.length).toBe(before+2);row=await getHandoff(row.id);expect(row.status).toBe('connecting');
  const event={FriendlyName:`servicing-${row.id}`,ConferenceSid:'CF'+'a'.repeat(32),StatusCallbackEvent:'participant-join'};
