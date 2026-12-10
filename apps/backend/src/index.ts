@@ -1775,6 +1775,8 @@ app.get('/api/v1/accounts/:id', requireOperatorAuth, async (c) => {
   });
 });
 
+class AccountUpdateError extends Error { constructor(message:string,readonly status:400|422=400){super(message);} }
+
 async function updateAccountAndEvaluate(loanId: string, body: any, operatorUser: string) {
   const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
   if (!loan) throw new Error('Loan account not found');
@@ -1813,9 +1815,9 @@ async function updateAccountAndEvaluate(loanId: string, body: any, operatorUser:
 
   const loanUpdates: Record<string, any> = { updatedAt: new Date() };
   const accountZone=body.servicingTimezone??loan.servicingTimezone;
-  if(body.servicingTimezone!==undefined){
-    try{localDate(new Date(),body.servicingTimezone);}catch{return c.json({error:'A valid account servicing IANA timezone is required.'},400);}
-    if(!body.reason?.trim())return c.json({error:'Document why the account calendar timezone is being set or corrected.'},400);
+  if(body.servicingTimezone!==undefined&&body.servicingTimezone!==loan.servicingTimezone){
+    try{localDate(new Date(),body.servicingTimezone);}catch{throw new AccountUpdateError('A valid account servicing IANA timezone is required.');}
+    if(typeof body.reason!=='string'||!body.reason.trim())throw new AccountUpdateError('Document why the account calendar timezone is being set or corrected.');
     loanUpdates.servicingTimezone=body.servicingTimezone;
     loanUpdates.dpdBaseline=currentDpd(loan);
     loanUpdates.dpdAsOfDate=localDate(new Date(),body.servicingTimezone);
@@ -1825,7 +1827,7 @@ async function updateAccountAndEvaluate(loanId: string, body: any, operatorUser:
   if (body.dpd !== undefined) {
     loanUpdates.dpd = Number(body.dpd);
     loanUpdates.dpdBaseline=Number(body.dpd);
-    if(!accountZone)return c.json({error:'Set the account servicing timezone before updating DPD.'},422);
+    if(!accountZone)throw new AccountUpdateError('Set the account servicing timezone before updating DPD.',422);
     loanUpdates.dpdAsOfDate=localDate(new Date(),accountZone);
     loanUpdates.delinquencyBucket = dpdBucket(Number(body.dpd));
   }
@@ -2120,7 +2122,7 @@ app.patch('/api/v1/accounts/:id', requireOperatorAuth, async (c) => {
     const result = await updateAccountAndEvaluate(loanId, body, operatorUser);
     return c.json(result);
   } catch (err: any) {
-    return c.json({ error: err.message || 'Failed to update account' }, 400);
+    return c.json({ error: err.message || 'Failed to update account' }, err instanceof AccountUpdateError?err.status:400);
   }
 });
 
@@ -2133,7 +2135,7 @@ app.patch('/api/v1/accounts/:id/test-flags', requireOperatorAuth, async (c) => {
     const result = await updateAccountAndEvaluate(loanId, body, operatorUser);
     return c.json(result);
   } catch (err: any) {
-    return c.json({ error: err.message || 'Failed to update account test flags' }, 400);
+    return c.json({ error: err.message || 'Failed to update account test flags' }, err instanceof AccountUpdateError?err.status:400);
   }
 });
 

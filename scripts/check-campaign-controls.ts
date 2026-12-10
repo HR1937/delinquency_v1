@@ -32,6 +32,7 @@ try{
  telephone=false;await page.reload({waitUntil:'networkidle'});
  await page.getByRole('button',{name:'Campaigns',exact:true}).click();await page.getByRole('button',{name:/Campaign smoke fixture/}).click();
  if(!await start.isDisabled())throw new Error('Browser mode must not permit automatic telephone start');
+ if(!await page.getByText('Select Telephone calls in the left sidebar to enable automatic calling. Changing the voice channel does not start this campaign.',{exact:true}).isVisible())throw new Error('Disabled Start needs a visible explanation');
  if(errors.length)throw new Error('Page error');
  console.log(JSON.stringify({startMapsToAutomaticEndpoint:true,pausePersists:true,browserModeCannotStartTelephone:true,pageErrors:errors.length,mockedActions:actions.length,paidProviderRequests:0}));
 }finally{await browser.close();}
