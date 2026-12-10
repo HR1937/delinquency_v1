@@ -89,3 +89,8 @@ Open `https://YOUR-BACKEND.onrender.com/health` and confirm JSON status ok. Rede
 Render Free services sleep after 15 idle minutes and take about a minute to wake. That can delay Vapi/Twilio webhooks and suspend background callbacks, DPD maintenance and retries while asleep. Use an always-on instance when demonstrating reliable voice/webhook/scheduler behavior; this guide does not purchase or select a paid service for you.
 
 Official references: [Render native monorepos](https://render.com/docs/monorepo-support), [Bun version](https://render.com/docs/bun-version), [environment import](https://render.com/docs/configure-environment-variables), [port binding](https://render.com/docs/web-services), [Free instance behavior](https://render.com/docs/free).
+
+
+### Switching Vapi organizations (10 December 2026)
+
+Local `.env` changes are not synchronized to Render by a Git push. In the existing Render backend service, open Environment and replace `VAPI_PRIVATE_API_KEY`, `VAPI_PUBLIC_KEY` and `VAPI_ASSISTANT_ID` with their current local values, then save/redeploy. The new assistant has already been migrated and verified. Leave `PUBLIC_BASE_URL` and `VAPI_QA_SERVER_URL` at the current public Render HTTPS origin and keep the backend/new-assistant webhook secrets consistent. Vercel obtains Vapi browser configuration from the backend, so no Vapi secret belongs in Vercel. `VAPI_SIP_URI` is unused by current call paths; `VAPI_PHONE_NUMBER_ID` may remain empty when the configured inline Twilio credentials/number are used. Historical provider artifacts in the old organization are not transferred by changing keys.

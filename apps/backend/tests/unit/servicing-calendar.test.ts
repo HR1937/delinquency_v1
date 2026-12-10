@@ -28,7 +28,9 @@ test('refreshes are absolute and never compound, rewind, invent a delinquency or
 test('spoken opening is professional, disclosure precedes name, and applying the runtime policy is idempotent',()=>{
  const first=browserPracticePolicy({messages:[{role:'system',content:'Canonical privacy and hardship rules.'}]});
  expect(first.firstMessage.toLowerCase()).not.toMatch(/demo|practice|sample|test/);
- expect(first.firstMessage.indexOf('recorded')).toBeLessThan(first.firstMessage.indexOf('full name'));
+ expect(first.firstMessage).toContain('Is now a good time to talk?');
+ expect(first.firstMessage).not.toContain('full name');
+ expect(first.modelMessages[0].content).toContain('A yes to availability is not recording consent');
  expect(first.modelMessages[0].content).toContain('A name answer alone is not recording consent');
  expect(first.modelMessages[0].content).toContain('For hardship stop payment requests');
  expect(browserPracticePolicy({messages:first.modelMessages}).modelMessages).toEqual(first.modelMessages);

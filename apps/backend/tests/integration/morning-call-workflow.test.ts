@@ -33,8 +33,8 @@ test('near matches request clarification; spelling correction succeeds and prese
  expect(initial.verified).toBe(false);expect(initial.nextAction).toBe('ask_spelling');
  expect((await tool(s,'get-borrower-context')).error).toBe('BROWSER_IDENTITY_REQUIRED');
  const corrected=await tool(s,'verify-identity',{method:'name',response:{fullName:'Hithvi Purohit',spelledFirstName:'H-E-T-V-I',spelledLastName:'P-U-R-O-H-I-T'}});
- expect(corrected.verified).toBe(true);expect(corrected.recordingConsent).toBe(true);
- expect((await tool(s,'get-borrower-context')).success).toBe(true);
+ expect(corrected.verified).toBe(true);expect(corrected.recordingConsent).toBe(true);expect(corrected.acceptedName).toBe('Hetvi Purohit');
+ const facts=await tool(s,'get-borrower-context');expect(facts.success).toBe(true);expect(facts.context.dpdSpoken).toBe(`${facts.context.dpd} days past due`);
  expect((await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,phone.id)}))?.isVerified).toBe(false);
 });
 test('permission alone cannot invent a name and a partial or similar name never verifies',()=>{

@@ -110,6 +110,22 @@ test('the previous exact-attempt prompt clause is removed rather than left in co
 });
 test('verification cannot automatically interrupt letters with a request-start acknowledgement',()=>{
  const tools=browserTools('https://example.invalid/callback');
- expect(tools.find(t=>t.function.name==='verify_identity')?.messages).toEqual([]);
- expect(tools.find(t=>t.function.name==='send_payment_link')?.messages[0].content).toContain('preparing your link');
+ expect(tools.find(t=>t.function.name==='verify_identity')?.messages).toEqual([{type:'request-start',content:''}]);
+ expect(tools.find(t=>t.function.name==='send_payment_link')?.messages[0].content).toContain('send that text');
+});
+
+// Missing request-start triggers Vapi defaults; [] is not silence.
+test('read-only and bookkeeping tools explicitly suppress provider filler defaults',()=>{
+ const tools=browserTools('https://example.invalid/callback');
+ for(const name of ['verify_identity','get_borrower_context','log_disposition','prepare_closing']){
+  const tool=tools.find(t=>t.function.name===name)!;
+  expect(tool.messages.filter(m=>m.type==='request-start')).toEqual([{type:'request-start',content:''}]);
+ }
+});
+test('read-back discloses the accepted name only after both match and recording permission',()=>{
+ const expected={firstName:'Hetvi',lastName:'Purohit'};
+ const accepted=assessBrowserName(expected,{fullName:'Hetvi Purohilt',recordingConsent:true});
+ expect(accepted.verified).toBe(true);expect(accepted.acceptedName).toBe('Hetvi Purohit');
+ expect(assessBrowserName(expected,{fullName:'Hetvi Purohilt'}).acceptedName).toBeUndefined();
+ expect(assessBrowserName(expected,{fullName:'John Smith',recordingConsent:true}).acceptedName).toBeUndefined();
 });

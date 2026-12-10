@@ -63,7 +63,7 @@ test('campaign workspace batches account membership and the same current eligibi
 });
 test('practice opening initiates disclosure and backend requires both name match and recording permission',async()=>{
  const model={messages:[{role:'system',content:'Existing canonical instructions.'}]};const policy=browserPracticePolicy(model);
- expect(policy.firstMessageMode).toBe('assistant-speaks-first');expect(policy.firstMessage).toContain('recorded');expect(policy.firstMessage).toContain('full name');expect(model.messages[0].content).toBe('Existing canonical instructions.');
+ expect(policy.firstMessageMode).toBe('assistant-speaks-first');expect(policy.firstMessage).toContain('recorded');expect(policy.firstMessage).toContain('good time to talk');expect(model.messages[0].content).toBe('Existing canonical instructions.');
  const [record]=await db.insert(conversationSessions).values({sessionId:`BROWSER-NAME-${crypto.randomUUID()}`,loanId:loan.id,sourceProvenance:'browser_account_test',borrowerId:(await db.query.borrowers.findFirst({where:(b,{eq})=>eq(b.loanId,loan.id)}))!.id,campaignId:camp.id}).returning();
  const invoke=async(tool:string,payload:any={})=>await (await app.request(new Request(`http://localhost/api/v1/tools/${tool}`,{method:'POST',headers:{'Content-Type':'application/json','x-vapi-secret':config.VAPI_WEBHOOK_SECRET},body:JSON.stringify({callAttemptId:record.sessionId,...payload})}))).json();
  expect((await invoke('get-borrower-context')).error).toBe('BROWSER_IDENTITY_REQUIRED');
