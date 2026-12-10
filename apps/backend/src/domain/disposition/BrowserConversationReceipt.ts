@@ -1,8 +1,9 @@
 import {sanitizeText} from '../../utils/sanitizer';
-export function browserReceipt(session:any,lines:any[]=[],requestedDisposition?:string){
+export function browserReceipt(session:any,lines:any[]=[],requestedDisposition?:string,providerEndedReason=''){
   const context=session.participantContext||{};
   const answered=lines.some(l=>l.role==='user'&&String(l.text||'').trim())||Number(context.nameVerificationAttempts||0)>0||context.verificationMethod==='browser_test_name_only';
   let disposition=requestedDisposition||session.structuredDisposition||null;
+  if(session.transportType==='PSTN'&&!answered){if(/voicemail/i.test(providerEndedReason))disposition='NO_RPC_VOICEMAIL';else if(/did-not-answer|no-answer|busy/i.test(providerEndedReason))disposition='NO_RPC_NO_ANSWER';}
   if(answered&&disposition==='NO_RPC_NO_ANSWER')disposition=context.browserNameVerified?'RPC_NO_RESOLUTION':'NO_RPC_VERIFICATION_FAILURE';
   if(session.sourceProvenance==='browser_account_test'&&!context.browserNameVerified&&String(disposition||'').startsWith('RPC_'))disposition='NO_RPC_VERIFICATION_FAILURE';
   if(!disposition&&answered&&session.sourceProvenance==='browser_account_test')disposition=context.browserNameVerified?'RPC_NO_RESOLUTION':'NO_RPC_VERIFICATION_FAILURE';

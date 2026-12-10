@@ -1,3 +1,4 @@
+import {CampaignDialer} from './CampaignDialer';
 import {refreshServicingDates} from '../domain/accounts/ServicingClockService';
 import { db } from '../db/client';
 import { callbacks, ptpCommitments, scheduledJobs } from '../db/schema';
@@ -61,6 +62,7 @@ export function startJobs() {
   DurableJobScheduler.start(15000); // Poll every 15 seconds
   startCallbackPoller();
   startPtpMonitor();
+  setInterval(()=>void CampaignDialer.tick().catch(()=>console.error('[CampaignDialer] Poll failed; no automatic provider retry.')),15000);
   console.log('[Jobs] Durable job scheduler, callback poller, and PTP monitor active.');
 }
 

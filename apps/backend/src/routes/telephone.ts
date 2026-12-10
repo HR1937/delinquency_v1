@@ -18,7 +18,7 @@ telephoneRoutes.post('/call',async c=>{
  if(!/^[0-9a-f-]{36}$/i.test(body.requestId||''))return c.json({error:'A unique request ID is required.'},400);
  if(!(await OperationalSettingsService.getSettings()).effective.outboundCalls)return c.json({error:'Select telephone mode first.'},423);
  let ctx;try{ctx=await evaluateContact(body.loanId,body.campaignId,body.phoneNumberId,'telephone');}catch(error){return c.json({error:(error as Error).message},422);}
- const owner=await authorizedTelephoneContact(ctx.loan,ctx.phone);
+ const owner=await authorizedTelephoneContact(ctx.loan,ctx.phone,ctx.campaign);
  if(!owner)return c.json({error:'This destination has no owner authorization for a supervised telephone call.'},403);
  const member=await db.query.campaignMembers.findFirst({where:(m,{and,eq})=>and(eq(m.campaignId,body.campaignId),eq(m.loanId,body.loanId),eq(m.selectedPhoneNumberId,ctx.phone.id),eq(m.status,'active'))});
  if(!member||!ctx.borrower||!['active','ready','running'].includes(ctx.campaign?.status||''))return c.json({error:'An active campaign membership with its selected contact is required.'},422);

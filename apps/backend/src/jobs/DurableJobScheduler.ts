@@ -156,6 +156,10 @@ export class DurableJobScheduler {
       return;
     }
 
+    if(jobType==='CAMPAIGN_RUN'){
+      await db.update(scheduledJobs).set({status:'awaiting_operator',blockedAtExecutionReason:'Queue prepared. Explicitly start automatic calling on the campaign; the paced campaign worker owns initial dialing.',updatedAt:now}).where(eq(scheduledJobs.id,jobId));return;
+    }
+
     // Reload loan, borrower, phone, campaign, DNC, V1, callbacks, call attempts
     const loan = await db.query.loans.findFirst({ where: (l, { eq }) => eq(l.id, loanId) });
     if (!loan) {
@@ -196,6 +200,8 @@ export class DurableJobScheduler {
     if (!camp) {
       await db.update(scheduledJobs).set({status:'blocked_at_execution',blockedAtExecutionReason:'No campaign is linked to this follow-up. Select a campaign before telephone execution.',updatedAt:now}).where(eq(scheduledJobs.id,jobId));return;
     }
+
+    if(camp?.status==='running'){await db.update(scheduledJobs).set({status:'awaiting_operator',blockedAtExecutionReason:'This running campaign uses the paced automatic worker for due borrower callbacks.',updatedAt:now}).where(eq(scheduledJobs.id,jobId));return;}
 
     // Safety: If job is automated campaign run, ensure campaign is active
     if ((job.jobType === 'CAMPAIGN_RUN' || job.job_type === 'CAMPAIGN_RUN') && camp?.status !== 'active') {

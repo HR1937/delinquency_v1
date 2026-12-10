@@ -94,3 +94,10 @@ Official references: [Render native monorepos](https://render.com/docs/monorepo-
 ### Switching Vapi organizations (10 December 2026)
 
 Local `.env` changes are not synchronized to Render by a Git push. In the existing Render backend service, open Environment and replace `VAPI_PRIVATE_API_KEY`, `VAPI_PUBLIC_KEY` and `VAPI_ASSISTANT_ID` with their current local values, then save/redeploy. The new assistant has already been migrated and verified. Leave `PUBLIC_BASE_URL` and `VAPI_QA_SERVER_URL` at the current public Render HTTPS origin and keep the backend/new-assistant webhook secrets consistent. Vercel obtains Vapi browser configuration from the backend, so no Vapi secret belongs in Vercel. `VAPI_SIP_URI` is unused by current call paths; `VAPI_PHONE_NUMBER_ID` may remain empty when the configured inline Twilio credentials/number are used. Historical provider artifacts in the old organization are not transferred by changing keys.
+
+
+### Automatic campaign worker
+
+After deploying the automatic-campaign change, add `CAMPAIGN_AUTODISPATCH_ENABLED=true` to permit the UI's **Start automatic calls** action. Optional defaults are `DIALER_MAX_CONCURRENT_CALLS=1` and `DIALER_MIN_INTERVAL_SECONDS=15`. Do not enable `PRODUCTION_CALLS_ENABLED` merely for the confirmed GenZ team cohort; scoped confirmed-team authorization and Twilio verification are used for that cohort. Existing Vapi/Twilio keys and callback URLs stay unchanged.
+
+Select Telephone calls, then explicitly start the desired campaign; prepared/ready campaigns do not start automatically on deployment. Pausing stops new calls. Use an always-on Render instance for unattended execution; a sleeping free web service cannot run the timer. Details: AUTOMATIC_CAMPAIGN_CALLING.md.

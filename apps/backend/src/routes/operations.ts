@@ -1,3 +1,4 @@
+import {CampaignDialer,startAutomaticCampaign} from '../jobs/CampaignDialer';
 import {localDate,calendarDays} from '../domain/accounts/ServicingClock';
 import {refreshServicingDates} from '../domain/accounts/ServicingClockService';
 import { TelephoneDestinationPolicy } from '../providers/twilio/TelephoneDestinationPolicy';
@@ -14,6 +15,8 @@ import { isReferenceAccount,isBrowserTestAccount,matchesAccountScope } from '../
 
 export const operationsRoutes = new Hono();
 operationsRoutes.use('*', requireOperatorAuth);
+operationsRoutes.post('/campaigns/:id/start',async c=>{const result=await startAutomaticCampaign(c.req.param('id'));return c.json(result,result.success?200:423);});
+operationsRoutes.get('/dialer',async c=>c.json({heartbeat:CampaignDialer.heartbeat,maxConcurrentCalls:config.DIALER_MAX_CONCURRENT_CALLS,minIntervalSeconds:config.DIALER_MIN_INTERVAL_SECONDS}));
 operationsRoutes.get('/summary', async c => {
   const [allAccounts, allContacts, camps, allMembers, allSessions, allCalls, allJobs, allEscalations, allOutbox, allDnc, allHandoffs] = await Promise.all([
     db.query.loans.findMany(), db.query.phoneNumbers.findMany(), db.query.campaigns.findMany(), db.query.campaignMembers.findMany(),
@@ -104,7 +107,7 @@ operationsRoutes.post('/campaigns/:id/prepare', async c => {
     await db.insert(scheduledJobs).values({ jobType: 'CAMPAIGN_RUN', campaignId: id, loanId: m.loanId, phoneNumberId: phone?.id || null, dueAtUtc: m.nextContactAt || new Date(), originalTimezoneIana: phone?.timezoneIana || null, scheduledBy: 'operator', notes: 'Prepared campaign contact. Eligibility will be checked again at execution.' });
     created++;
   }
-  await db.update(campaigns).set({ status: 'ready', updatedAt: new Date() }).where(eq(campaigns.id, id));
+  await db.update(campaigns).set({ status: camp.status==='running'?'running':'ready', updatedAt: new Date() }).where(eq(campaigns.id, id));
   await db.insert(stateChangeLog).values({ fieldName: 'campaign_queue_prepared', newValue: { campaignId: id, created }, changedBy: 'operator' });
   return c.json({ success: true, created, message: 'Queue prepared. No calls were placed.' });
 });

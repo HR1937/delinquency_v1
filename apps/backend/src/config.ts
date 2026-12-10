@@ -52,6 +52,8 @@ const ConfigSchema = z.object({
   PRODUCTION_CALLS_ENABLED: z.string().default('false').transform(v => v === 'true'),
   SUPERVISED_QA_VOICE_ENABLED: z.string().default('false').transform(v => v === 'true'),
   AUTHORIZED_TELEPHONE_PARTICIPANT_IDS: z.string().default(''),
+  DIALER_MAX_CONCURRENT_CALLS: z.coerce.number().int().min(1).max(20).default(1),
+  DIALER_MIN_INTERVAL_SECONDS: z.coerce.number().int().min(15).default(15),
   CAMPAIGN_AUTODISPATCH_ENABLED: z.string().default('false').transform(v => v === 'true'),
   VAPI_WEB_QA_MODE: z.string().default('disable').transform(v => {
     const clean = (v || '').trim().toLowerCase();

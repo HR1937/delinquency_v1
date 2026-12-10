@@ -1,3 +1,4 @@
+import {config} from '../../config';
 import {authorizedTelephoneContact} from '../accounts/AuthorizedTelephone';
 import { db } from '../../db/client';
 import {currentDpd,delinquencyBucket} from '../accounts/ServicingClock';
@@ -26,17 +27,17 @@ export async function evaluateContact(loanId: string, campaignId?: string, phone
   const phones = snapshot?snapshot.phones.filter(p=>p.loanId===loanId):await db.query.phoneNumbers.findMany({ where: (p, { eq }) => eq(p.loanId, loanId) });
   const phone = phoneId ? phones.find(p => p.id === phoneId) : phones.find(p => p.isPrimary && p.isActive) || phones.find(p => p.isActive);
   if (!phone) throw new Error('An active contact belonging to this account is required');
-  const authorizedTelephone=browserTest&&channel==='telephone'?!!(await authorizedTelephoneContact(loan,phone)):false;
-  const [dnc, restrictions, callbacks, attempts, sessions, activeTelephone] = snapshot? [snapshot.dnc.filter(d=>d.loanId===loanId&&d.isActive),snapshot.restrictions.filter(r=>r.loanId===loanId&&r.isActive),snapshot.callbacks.filter(c=>c.loanId===loanId&&c.status==='scheduled'),snapshot.attempts.filter(a=>a.loanId===loanId).sort((a,b)=>b.initiatedAt.getTime()-a.initiatedAt.getTime()),snapshot.sessions,snapshot.attempts.filter(a=>['initiated','dispatch_requested','provider_accepted','ringing','answered'].includes(a.callStatus))] : await Promise.all([
+  const authorizedTelephone=browserTest&&channel==='telephone'?!!(await authorizedTelephoneContact(loan,phone,campaign)):false;
+  const [dnc, restrictions, callbacks, attempts, sessions, activeTelephone] = snapshot? [snapshot.dnc.filter(d=>d.loanId===loanId&&d.isActive),snapshot.restrictions.filter(r=>r.loanId===loanId&&r.isActive),snapshot.callbacks.filter(c=>c.loanId===loanId&&c.status==='scheduled'),snapshot.attempts.filter(a=>a.loanId===loanId).sort((a,b)=>b.initiatedAt.getTime()-a.initiatedAt.getTime()),snapshot.sessions,snapshot.attempts.filter(a=>['initiated','dispatch_requested','dispatch_unconfirmed','provider_accepted','queued','ringing','answered','in-progress'].includes(a.callStatus))] : await Promise.all([
     db.query.dncRecords.findMany({ where: (d, { and, eq }) => and(eq(d.loanId, loanId), eq(d.isActive, true)) }),
     db.query.v1Restrictions.findMany({ where: (v, { and, eq }) => and(eq(v.loanId, loanId), eq(v.isActive, true)) }),
     db.query.callbacks.findMany({ where: (c, { and, eq }) => and(eq(c.loanId, loanId), eq(c.status, 'scheduled')) }),
     db.query.callAttempts.findMany({ where: (a, { eq }) => eq(a.loanId, loanId), orderBy: [desc(callAttempts.initiatedAt)] }),
     db.query.conversationSessions.findMany(),
-    db.query.callAttempts.findMany({ where: (a, { inArray }) => inArray(a.callStatus, ['initiated','dispatch_requested','provider_accepted','ringing','answered']) }),
+    db.query.callAttempts.findMany({ where: (a, { inArray }) => inArray(a.callStatus, ['initiated','dispatch_requested','dispatch_unconfirmed','provider_accepted','queued','ringing','answered','in-progress']) }),
   ]);
   const evaluation = PreDialGate.evaluate({
-    channel, loan, phone,isBrowserTest:browserTest,isOwnerAuthorizedTelephoneTest:authorizedTelephone,
+    channel, loan, phone,maxConcurrentAllowed:channel==='telephone'?config.DIALER_MAX_CONCURRENT_CALLS:undefined,isBrowserTest:browserTest,isOwnerAuthorizedTelephoneTest:authorizedTelephone,
     ...(browserTest&&loan.scenarioType==='browser_demo:LN-100017'?{simulatedPriorAttempt:{initiatedAt:new Date(now.getTime()-3600000)}}:{}),
     campaign: campaign || { id: 'account-preview', dpdMin: 1, dpdMax: 59, maxAttempts: 3, dailyCap: 2, weeklyCap: 6, cooldownHours: 4 },
     accountDnc: dnc.some(d => d.scope === 'account' || d.scope === 'both'),
@@ -44,7 +45,7 @@ export async function evaluateContact(loanId: string, campaignId?: string, phone
     activeV1Restrictions: restrictions.filter(r => (!r.phoneNumberId || r.phoneNumberId === phone.id) && (!r.restrictionStart || r.restrictionStart <= now) && (!r.restrictionEnd || r.restrictionEnd > now)),
     pendingCallbacks: callbacks,
     recentCallAttempts: attempts.filter(a => a.id !== excludeAttemptId && !(channel==='browser'&&browserTest&&a.callMode==='OWNER_AUTHORIZED_TEST')),
-    activeConcurrentCalls: channel === 'browser' ? sessions.filter(s => ['connecting', 'connected', 'in_progress'].includes(s.sessionStatus) && !s.endedAt && now.getTime() - s.startedAt.getTime() < 3600000).length : activeTelephone.filter(a => a.id !== excludeAttemptId && !a.endedAt && now.getTime() - a.initiatedAt.getTime() < 3600000).length,
+    activeConcurrentCalls: channel === 'browser' ? sessions.filter(s => ['connecting', 'connected', 'in_progress'].includes(s.sessionStatus) && !s.endedAt && now.getTime() - s.startedAt.getTime() < 3600000).length : activeTelephone.filter(a => a.id !== excludeAttemptId && !a.endedAt).length,
   }, now);
   if(browserTest&&channel==='telephone'&&!authorizedTelephone){evaluation.eligible=false;evaluation.reason='This account permits browser audio. Telephone calls require separate explicit owner authorization.';evaluation.finalResult='BLOCKED_OTHER' as any;}
   const borrower = snapshot?snapshot.borrowers.find(b=>b.loanId===loanId&&b.id===phone.borrowerId):await db.query.borrowers.findFirst({ where: (b, { and, eq }) => and(eq(b.loanId, loanId), eq(b.id, phone.borrowerId)) });

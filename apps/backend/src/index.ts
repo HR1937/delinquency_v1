@@ -65,6 +65,7 @@ import crypto from 'crypto';
 import { eq, desc, and, or, inArray, sql } from 'drizzle-orm';
 import { PreDialGate } from './domain/eligibility/PreDialGate';
 import { TwilioSmsService } from './providers/twilio/TwilioSmsService';
+import {startAutomaticCampaign} from './jobs/CampaignDialer';
 import { DurableJobScheduler } from './jobs/DurableJobScheduler';
 import { VapiClient } from './providers/vapi/VapiClient';
 import { PostCallProcessor } from './domain/disposition/PostCallProcessor';
@@ -699,7 +700,8 @@ app.patch('/api/v1/campaigns/:id/status', requireOperatorAuth, async (c) => {
     return c.json({ error: 'INVALID_STATUS', message: `Status must be one of: ${validStatuses.join(', ')}` }, 400);
   }
   const previous = await db.query.campaigns.findFirst({ where: (p, { eq }) => eq(p.id, campaignId) });
-  const requestedStatus = body.status === 'running' ? 'ready' : body.status;
+  if(body.status==='running'){const result=await startAutomaticCampaign(campaignId);return c.json(result,result.success?200:423);}
+  const requestedStatus = body.status;
   const [updated] = await db.update(campaigns)
     .set({ status: requestedStatus, updatedAt: new Date() })
     .where(eq(campaigns.id, campaignId))
@@ -4312,9 +4314,9 @@ app.post('/api/v1/webhooks/browser/:sessionId/:token', async (c) => {
     const messages = message.artifact?.messages || message.messages;
     const transcript = Array.isArray(messages) ? messages.filter((m: any) => ['assistant','bot','user'].includes(m.role)).map((m: any) => ({ role: m.role==='bot'?'assistant':m.role, text: sanitizeText(m.message || m.content || ''), timestamp: m.time })) : session.transcript;
     const isFailure = /error|failed/.test(message.endedReason || '');
-    const receipt=browserReceipt({...session,sessionStatus:isFailure?'failed':'completed'},Array.isArray(transcript)?transcript:[],message.analysis?.structuredData?.disposition||session.structuredDisposition);
+    const receipt=browserReceipt({...session,sessionStatus:isFailure?'failed':'completed'},Array.isArray(transcript)?transcript:[],message.analysis?.structuredData?.disposition||session.structuredDisposition,message.endedReason||'');
     const generatedSummary=providerSummary(message);
-    if(session.transportType==='PSTN'){const attemptId=(session.participantContext as any)?.authorizedTelephoneAttemptId;if(attemptId)await db.update(callAttempts).set({callStatus:isFailure?'failed':'completed',endedAt:new Date(),disposition:receipt.disposition,isRightPartyContact:!!(session.participantContext as any)?.browserNameVerified,transcriptText:transcript?.map((t:any)=>`${t.role}: ${t.text}`).join('\n'),sentiment:providerSentiment(message)?.label||null}).where(eq(callAttempts.id,attemptId));}
+    if(session.transportType==='PSTN'){const attemptId=(session.participantContext as any)?.authorizedTelephoneAttemptId;if(attemptId)await db.update(callAttempts).set({callStatus:isFailure?'failed':/busy/i.test(message.endedReason||'')?'busy':/did-not-answer|no-answer/i.test(message.endedReason||'')?'no_answer':'completed',endedAt:new Date(),disposition:receipt.disposition,isRightPartyContact:!!(session.participantContext as any)?.browserNameVerified,transcriptText:transcript?.map((t:any)=>`${t.role}: ${t.text}`).join('\n'),sentiment:providerSentiment(message)?.label||null}).where(eq(callAttempts.id,attemptId));}
     await db.update(conversationSessions).set({participantContext:{...(session.participantContext as any||{}),providerSentiment:providerSentiment(message)}, endOfCallReport: message, recordingUrl: message.artifact?.recordingUrl || message.recordingUrl || null,
       transcript: Array.isArray(transcript)&&transcript.length?transcript:session.transcript, summary: generatedSummary||session.summary||receipt.summary,
       summarySource:generatedSummary?'vapi_structured_output':session.summarySource||'local_receipt',
@@ -4323,8 +4325,8 @@ app.post('/api/v1/webhooks/browser/:sessionId/:token', async (c) => {
       structuredDisposition: receipt.disposition,
       durationSeconds: Math.max(0, Math.round(Number(message.durationSeconds) || session.durationSeconds || 0)),
       sessionStatus: isFailure ? 'failed' : 'completed', endedAt: new Date(), updatedAt: new Date() }).where(eq(conversationSessions.id, session.id));
-    if(session.loanId&&message.analysis?.structuredData?.disposition){
-      try{await saveBrowserOutcome(session.id,message.analysis.structuredData.disposition,message.analysis.structuredData,message.analysis?.summary||'');}
+    if(session.loanId&&(message.analysis?.structuredData?.disposition||(session.transportType==='PSTN'&&receipt.disposition?.startsWith('NO_RPC_')))){
+      try{await saveBrowserOutcome(session.id,message.analysis?.structuredData?.disposition||receipt.disposition,{...(message.analysis?.structuredData||{}),...(receipt.disposition?.startsWith('NO_RPC_')?{rpc:false}:{})},message.analysis?.summary||'');}
       catch(error){
         await db.insert(stateChangeLog).values({loanId:session.loanId,sessionId:id,fieldName:'browser_outcome_requires_review',newValue:{error:(error as Error).message},changedBy:'vapi_provider'});
         await db.insert(humanEscalations).values({loanId:session.loanId,reason:'POST_CONVERSATION_REVIEW',notes:`Browser ${id}: ${(error as Error).message}`});
