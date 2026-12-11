@@ -59,7 +59,7 @@ export async function updateCallback(id:string, body:Record<string,any>, actor:s
     }).where(eq(callbacks.id,id)).returning();
     // An explicit link prevents another callback on the same account from being changed.
     for(const job of jobs)await tx.update(scheduledJobs).set({
-      status:status==='scheduled'?(cb.assignedContactId?'awaiting_staff':'scheduled'):status,
+      status:status==='scheduled'?(cb.sourceType==='SPECIALIST_CALLBACK'||cb.assignedContactId?'awaiting_staff':'scheduled'):status,
       completedAt:status==='completed'?new Date():null,
       dueAtUtc:due??cb.callbackScheduledDatetime,originalTimezoneIana:timezone??cb.callbackTimezoneIana,
       ...(body.humanReadableNote!==undefined?{notes:body.humanReadableNote}:{}),

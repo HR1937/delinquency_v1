@@ -32,23 +32,31 @@ export async function latestHandoff(sessionId:string){return (await db.execute(s
 export const humanAudioMode=(session:any):'browser'|'phone'=>session.transportType==='PSTN'||session.participantContext?.humanAudioMode==='phone'?'phone':'browser';
 
 /** Ringing a person is not a successful transfer. Connection requires accepted staff + both conference legs. */
-export async function startHumanHandoff(sessionId:string,reason:string,notes:string,clientOverride?:any,phoneBridgeConsent=false){
- const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,sessionId)});
+export async function startHumanHandoff(sessionId:string,reason:string,notes:string,clientOverride?:any,phoneBridgeConsent=false,spokenChoice?:{audioMode?:string;confirmed?:boolean}){
+ let session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,sessionId)});
  if(!session?.loanId||!session.phoneNumberId||session.endedAt)throw new Error('An active account conversation is required.');
  // Protected handling survives unavailable or cancelled routing; an ordinary human request is not hardship.
  if(/HARDSHIP|LOSS_MITIGATION|SAFETY|DISPUTE|LEGAL|ATTORNEY|SCRA|DECEASED/i.test(reason))await db.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||'{"paymentDiscussionStopped":true}'::jsonb`}).where(eq(conversationSessions.id,session.id));
  const existing=await latestHandoff(session.id);if(existing)return {success:!['failed','unavailable','cancelled','declined','unconfirmed'].includes(existing.status),...handoffView(existing),message:'Existing transfer request retained; no duplicate staff call was made.'};
- if(session.transportType!=='PSTN'&&session.participantContext?.requireHumanAudioChoice===true&&!['browser','phone'].includes(session.participantContext?.humanAudioMode))return {success:false,status:'unavailable',code:'TRANSFER_AUDIO_CHOICE_REQUIRED',message:'Confirm on screen whether the borrower stays in browser audio or receives a phone call. No representative was called. Wait for that choice before retrying transfer.'};
+ if(session.transportType!=='PSTN'&&spokenChoice?.confirmed===true&&['browser','phone'].includes(spokenChoice.audioMode||'')){
+  await db.transaction(async tx=>{
+   await tx.execute(sql`SELECT id FROM conversation_sessions WHERE id=${session!.id} FOR UPDATE`);
+   if((await tx.execute(sql`SELECT id FROM human_handoffs WHERE conversation_session_id=${session!.id}`)).length)return;
+   await tx.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||${JSON.stringify({humanAudioMode:spokenChoice.audioMode,humanPhoneConsent:spokenChoice.audioMode==='phone',humanAudioChoiceSource:'borrower_voice'})}::jsonb`}).where(eq(conversationSessions.id,session!.id));
+  });
+  session=(await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,sessionId)}))!;
+ }
+ if(session.transportType!=='PSTN'&&session.participantContext?.requireHumanAudioChoice===true&&!['browser','phone'].includes(session.participantContext?.humanAudioMode))return {success:false,status:'choice_required',code:'TRANSFER_AUDIO_CHOICE_REQUIRED',message:'No call was made. Ask the borrower by voice: Would you like to keep speaking here in the browser, or continue on your saved phone? Wait for their answer, then retry with audioMode browser or phone and audioChoiceConfirmed true. No button is required. This is not representative unavailability.'};
  const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});if(!phone)throw new Error('Conversation contact missing.');
  if(!config.TWILIO_VOICE_NUMBER||!config.TWILIO_ACCOUNT_SID||!config.TWILIO_AUTH_TOKEN)throw new Error('Telephone integration is not configured.');
  if(session.transportType!=='PSTN'&&humanAudioMode(session)==='phone'){
-  if(session.participantContext?.humanPhoneConsent!==true)return {success:false,code:'PHONE_CONTINUATION_NOT_AUTHORIZED',status:'unavailable',message:'Choose phone continuation in the conversation workspace before a borrower phone call can be made.'};
+  if(session.participantContext?.humanPhoneConsent!==true)return {success:false,code:'PHONE_CONTINUATION_NOT_AUTHORIZED',status:'unavailable',message:'Ask the borrower by voice to choose phone continuation before a borrower phone call can be made.'};
   if(!(await TelephoneDestinationPolicy.check(phone.phoneE164,clientOverride)).permitted)return {success:false,code:'BORROWER_DESTINATION_NOT_APPROVED',status:'unavailable',message:'The borrower telephone destination is not approved by the provider. Nobody was called.'};
  }
  if(humanAudioMode(session)==='browser'){
   if(!browserBridgeConfigured())return {success:false,status:'unavailable',code:'BROWSER_AUDIO_NOT_CONFIGURED',message:'The browser-to-phone audio bridge is not configured. Nobody was called. Do not claim the borrower number is busy or offer to call that same number twice.'};
   const ready=(session.participantContext as any)?.browserAudioReadyAt;
-  if(!ready||Date.now()-Date.parse(ready)>3600000)return {success:false,status:'unavailable',code:'BROWSER_AUDIO_NOT_READY',message:'Representative browser audio is not connected yet. Ask the operator to enable representative audio in the conversation workspace. Nobody was called.'};
+  if(!ready||Date.now()-Date.parse(ready)>3600000)return {success:false,status:'unavailable',code:'BROWSER_AUDIO_NOT_READY',message:'Representative browser audio is not connected yet. Explain that the browser audio connection is not ready; do not claim staff are busy. Nobody was called.'};
  }
 
  let borrowerCallSid:string|null=null;
@@ -77,7 +85,7 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
   return {unavailable:true,reviewId:review.id};
  });
  if('duplicate'in reserved)return {success:true,...handoffView(reserved.duplicate),message:'Transfer already requested; no second call was placed.'};
- if('unavailable'in reserved)return {success:false,execution:'review_saved',escalationId:reserved.reviewId,status:'unavailable',code:!candidates.length?'NO_ENABLED_REPRESENTATIVE':!eligible.length?'STAFF_DESTINATION_NOT_APPROVED':'STAFF_BUSY',clock:servicingClock(phone.timezoneIana||'UTC'),message:!candidates.length?'No eligible representative is enabled in the human queue. Human review saved; no call placed. Use get_specialist_availability to find a real callback slot.':!eligible.length?'Available staff destinations are not approved by the telephone provider. No call placed; human review saved.':'Representatives are already occupied or reserved. Use get_specialist_availability for a callback slot; no live connection is confirmed.'};
+ if('unavailable'in reserved)return {success:false,execution:'review_saved',escalationId:reserved.reviewId,status:'unavailable',code:!candidates.length?'NO_ENABLED_REPRESENTATIVE':!eligible.length?'STAFF_DESTINATION_NOT_APPROVED':'STAFF_BUSY',clock:servicingClock(phone.timezoneIana||'UTC'),message:!candidates.length?'No eligible representative is enabled in the human queue. Human review saved; no call placed. Ask for the preferred callback time and save a specialist callback request.':!eligible.length?'Available staff destinations are not approved by the telephone provider. No call placed; human review saved.':'Representatives are already occupied or reserved. Ask for the preferred callback time and save a specialist callback request; no live connection is confirmed.'};
  const row=reserved.row as any,client=clientOverride||handoffClient();
  try{
   await db.execute(sql`UPDATE human_handoffs SET status='ringing' WHERE id=${row.id}`);
@@ -105,7 +113,7 @@ export async function cancelHandoff(row:any,clientOverride?:any,endConversation=
 
 export async function notifyHandoffFailure(row:any,announcement?:string){
  try{const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,row.conversation_session_id)});if(!session?.vapiCallId||session.endedAt)return;const result=await VapiClient.getCall(session.vapiCallId);if(!result.ok||result.data.status!=='in-progress'||!result.data.monitor?.controlUrl)return;const url=new URL(result.data.monitor.controlUrl);if(url.protocol!=='https:'||!url.hostname.endsWith('.vapi.ai'))return;
- await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${config.VAPI_PUBLIC_KEY}`},body:JSON.stringify(announcement?{type:'say',content:'Just one more moment. I am trying the next representative.'}:{type:'add-message',message:{role:'system',content:'The backend confirms that the requested human connection did not complete. Tell the caller truthfully and offer to check a specialist callback at their preferred time using specialist true. Do not claim any appointment before the backend reserves it.'},triggerResponseEnabled:true}),signal:AbortSignal.timeout(5000)});
+ await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${config.VAPI_PUBLIC_KEY}`},body:JSON.stringify(announcement?{type:'say',content:'Just one more moment. I am trying the next representative.'}:{type:'add-message',message:{role:'system',content:'The backend confirms that the requested human connection did not complete. Tell the caller truthfully and offer to check a specialist callback at their preferred time using specialist true. Do not claim any appointment or staff attendance. Confirm only the saved callback request.'},triggerResponseEnabled:true}),signal:AbortSignal.timeout(5000)});
  }catch{/* Stored status and the operator UI retain the failure even if the active audio control is unavailable. */}
 }
 
@@ -135,23 +143,22 @@ export function servicingClock(timezone:string,now=new Date()){
  const tomorrow=new Date(date+'T12:00:00Z');tomorrow.setUTCDate(tomorrow.getUTCDate()+1);
  return {nowUtc:now.toISOString(),timezone,localDate:date,tomorrowDate:tomorrow.toISOString().slice(0,10),localDateTime:new Intl.DateTimeFormat('en-GB',{timeZone:timezone,dateStyle:'full',timeStyle:'short'}).format(now)};
 }
+/** Compatibility name: resolves a requested local callback time, never staff availability. */
 export async function specialistAvailability(session:any,options:{relativeDay?:string;localTime?:string}={},now=new Date()){
  const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId)});
  if(!phone?.timezoneIana)throw new Error('Borrower timezone is missing.');
- const clock=servicingClock(phone.timezoneIana,now);
- const [roster,bookings]=await Promise.all([db.query.qaEscalationRecipients.findMany(),db.execute(sql`SELECT contact_id,starts_at,ends_at FROM specialist_bookings WHERE status='reserved' AND ends_at>now()`)]);
- const slots:any[]=[];const start=Math.ceil((now.getTime()+60000)/900000)*900000;
- for(let time=start;time<=now.getTime()+7*86400000&&slots.length<5;time+=900000){
-  const at=new Date(time),local=servicingClock(phone.timezoneIana,at);
-  if(local.localDate>clock.tomorrowDate&&options.relativeDay==='tomorrow')break;
-  if(options.relativeDay==='tomorrow'&&local.localDate!==clock.tomorrowDate)continue;
-  const localTime=new Intl.DateTimeFormat('en-GB',{timeZone:phone.timezoneIana,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(at);
-  if(options.localTime&&localTime!==options.localTime)continue;
-  if(localTime<'08:00'||localTime>='21:00')continue;
-  const staff=candidateStaff(roster,phone.phoneE164,at,15).find(r=>!bookings.some((b:any)=>b.contact_id===r.id&&new Date(b.starts_at).getTime()<time+900000&&new Date(b.ends_at).getTime()>time));
-  if(staff)slots.push({scheduledDatetime:at.toISOString(),timezone:phone.timezoneIana,localDate:local.localDate,localTime,staffName:staff.displayName});
+ const clock=servicingClock(phone.timezoneIana,now),slots:any[]=[];
+ if(options.localTime&&!/^([01]\d|2[0-3]):[0-5]\d$/.test(options.localTime))throw new Error('Use a valid local time HH:mm.');
+ if(options.localTime){
+  const target=options.relativeDay==='tomorrow'?clock.tomorrowDate:clock.localDate;
+  const dateFormat=new Intl.DateTimeFormat('en-CA',{timeZone:phone.timezoneIana,year:'numeric',month:'2-digit',day:'2-digit'});
+  const timeFormat=new Intl.DateTimeFormat('en-GB',{timeZone:phone.timezoneIana,hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+  for(let t=Math.floor(now.getTime()/60000)*60000+60000;t<=now.getTime()+48*3600000;t+=60000){
+   const at=new Date(t);
+   if(dateFormat.format(at)===target&&timeFormat.format(at)===options.localTime){slots.push({scheduledDatetime:at.toISOString(),timezone:phone.timezoneIana,localDate:target,localTime:options.localTime});break;}
+  }
  }
- return {success:true,clock,slots,reserved:false,message:'These are available configured staff slots, not confirmed appointments. Use the returned exact timestamp with schedule_callback specialist true after the caller agrees. Booking rechecks availability.'};
+ return {success:true,clock,slots,reserved:false,availabilityConfirmed:false,message:slots.length?'Requested local time resolved. No staff calendar checked and no appointment reserved. Save with schedule_callback, then confirm only the callback request.':'No future requested local time resolved. Ask for the preferred time if missing; otherwise clarify whether the caller means today or another date. Do not invent staff unavailability or a next available slot.'};
 }
 
 /** Advance only on a confirmed unanswered/busy/declined leg; uncertain requests never redial. */

@@ -152,9 +152,20 @@ test('new browser sessions require an explicit audio choice before ringing staff
  await db.update(conversationSessions).set({participantContext:{...s.participantContext,requireHumanAudioChoice:true}}).where(eq(conversationSessions.id,s.id));
  const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Choice fixture');
  expect(result.code).toBe('TRANSFER_AUDIO_CHOICE_REQUIRED');expect(created.length).toBe(before);
- await db.update(conversationSessions).set({participantContext:{...s.participantContext,requireHumanAudioChoice:true,humanAudioMode:'browser'}}).where(eq(conversationSessions.id,s.id));
- const confirmed=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Choice fixture');
+ const unconfirmed=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Choice fixture',undefined,false,{audioMode:'phone',confirmed:false});
+ expect(unconfirmed.code).toBe('TRANSFER_AUDIO_CHOICE_REQUIRED');expect(created.length).toBe(before);
+ const confirmed=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Choice fixture',undefined,false,{audioMode:'browser',confirmed:true});
  expect(confirmed.status).toBe('ringing');expect(created.length).toBe(before+1);await finish(confirmed.id!);
+ const saved=await db.query.conversationSessions.findFirst({where:(v,{eq})=>eq(v.id,s.id)});
+ expect(saved?.participantContext?.humanAudioChoiceSource).toBe('borrower_voice');
+});
+
+test('requested callback at 12:25 is preserved without inventing a staff timetable or next slot',async()=>{
+ const s=await makeSession(),before=created.length;
+ const result=await specialistAvailability(s,{relativeDay:'today',localTime:'12:25'},new Date('2026-12-11T06:52:00Z'));
+ expect(result.slots[0].scheduledDatetime).toBe('2026-12-11T06:55:00.000Z');
+ expect(result.slots[0].localTime).toBe('12:25');expect(result.availabilityConfirmed).toBe(false);
+ expect(result.reserved).toBe(false);expect(created.length).toBe(before);
 });
 
 test('busy and unanswered representatives advance once in editable priority order, then stop when exhausted',async()=>{

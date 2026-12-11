@@ -1,5 +1,16 @@
 # PoC assumptions and decisions
 
+## Owner correction — 11 December: voice choice and callback requests
+
+The original specification was re-read in full (14 pages). Pages 1, 4 and 6 define an outbound early-stage delinquency agent that establishes the reason for delinquency and ability/likelihood to cure, routes protected cases, and records outcomes. Page 9 explicitly permits specialist callbacks on hardship, but there is no staff calendar, timetable or quarter-hour appointment-grid requirement. Any older slot-reservation description below is superseded for new voice callback requests.
+
+At the moment the borrower accepts human help in a browser conversation, ask the browser-versus-saved-phone question by voice and wait for their answer. The transfer tool persists that explicit spoken choice; no pre-call banner or confirmation button. Already-telephone conversations keep the existing borrower leg. Matching helper/borrower numbers are allowed only when the borrower remains in browser audio.
+
+New specialist callbacks save the exact requested borrower-local time and a human-review job, without reserving a staff calendar slot or claiming attendance. Arbitrary minutes such as 12:25 are valid subject to actual borrower calling windows and existing contact restrictions. All enabled staff are assumed available for live attempts; provider busy/no-answer determines retry. Historical reservations are preserved, and legacy cancellation cleanup remains supported. A requested specialist callback awaits staff handling; it is not a confirmed automatic human call.
+
+Do not announce unavailable SMS channels at the start of account discussion. Explain channel limitations only when payment methods or that channel are relevant to the borrower’s request.
+
+
 ## Latest owner override — 9 December, bounded approximate name checks
 
 The verify_identity tool has no automatic request-start speech: that acknowledgement could interrupt letter fragments before the backend classified them. Payment-link, callback and handoff operations retain their short progress messages. Failed write actions have a separate per-caller-turn recovery budget; identical failed arguments are blocked and three failed variants require new caller input, while stop/DNC/cancellation remain available.
@@ -17,7 +28,7 @@ Updated 8 December 2026. The original Requirements Spec is authoritative; diagra
 | Busy/no answer | Announce trying another representative, then advance through enabled/provider-approved staff once each. | Backend queue tested; staff ring25seconds, press1 acceptance within10seconds. Real speech/phone timing not live verified. |
 | Unknown provider result | An uncertain dial is not automatically repeated. | Prevents duplicate calls/charges. |
 | Concurrent calls | Do not reserve the same representative for concurrent known active handoffs. | System-known reservations remain checked; no outside attendance inference. |
-| Browser participant | Conversation UI selects browser audio or a separate borrower phone call. No automatic fallback or model-controlled choice. | Browser audio allows matching account/helper numbers; phone continuation excludes them and requires provider approval for both phone destinations. |
+| Browser participant | After human help is agreed, the agent asks by voice whether to stay in browser audio or receive a separate borrower phone call. An explicit spoken choice authorizes the tool; no UI confirmation button. No automatic fallback. | Browser audio allows matching account/helper numbers; phone continuation excludes them and requires provider approval for both phone destinations. |
 | Telephone participant | Borrower already occupies their telephone destination. | Exclude that number from representative routing. |
 | Human connected | Both conference legs must join after representative acceptance. | Ringing, accepted, connected and ended are separate states. |
 | Human privacy | No Vapi audio connection or recording should remain attached while browser participants speak to the human. | Client awaits actual AI disconnect before accepting human audio. Twilio human conference recording is off. Real media isolation still needs a live test. |

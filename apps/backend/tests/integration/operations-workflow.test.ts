@@ -62,6 +62,17 @@ describe('Operations workflows against an isolated real PostgreSQL database',()=
     expect((await db.query.callbacks.findMany({where:(c,{eq})=>eq(c.conversationSessionId,session.id)})).length).toBe(1);
     const forbidden=await request('/tools/send-payment-link','POST',{callAttemptId:session.sessionId},{'x-vapi-secret':config.VAPI_WEBHOOK_SECRET});expect((await forbidden.json()).success).toBe(false);
   });
+  test('specialist callback saves an exact-minute request without a calendar reservation or guaranteed appointment',async()=>{
+    const [s]=await db.insert(conversationSessions).values({sessionId:`BROWSER-SPECIALIST-${id}`,loanId:loan.id,borrowerId:borrower.id,campaignId:camp.id,phoneNumberId:phone.id,transportType:'BROWSER_WEBRTC',participantContext:{browserNameVerified:true,recordingConsent:true}}).returning();
+    const due=callbackFixtureDate.replace('10:00:00','12:25:00');
+    const response=await request('/tools/schedule-callback','POST',{callAttemptId:s.sessionId,specialist:true,scheduledDatetime:due,timezone:'Asia/Kolkata',note:'Requested hardship follow-up'},{'x-vapi-secret':config.VAPI_WEBHOOK_SECRET});
+    const result=await response.json();expect(response.status).toBe(200);expect(result.success).toBe(true);expect(result.message).toContain('No staff calendar');
+    const cb=await db.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,result.callbackId)});
+    expect(cb?.sourceType).toBe('SPECIALIST_CALLBACK');expect(cb?.assignedContactId).toBeNull();expect(cb?.callbackScheduledDatetime.toISOString()).toBe(new Date(due).toISOString());
+    const job=await db.query.scheduledJobs.findFirst({where:(j,{eq})=>eq(j.callbackId,result.callbackId)});expect(job?.status).toBe('awaiting_staff');
+    expect((await request(`/callbacks/${result.callbackId}`,'PATCH',{humanReadableNote:'Keep requested time'})).status).toBe(200);
+    expect((await db.query.scheduledJobs.findFirst({where:(j,{eq})=>eq(j.id,job!.id)}))?.status).toBe('awaiting_staff');
+  });
   test('completing a session never invents a borrower disposition',async()=>{
     const res=await request(`/browser/sessions/${session.id}`,'PATCH',{ended:true,transcript:[{role:'user',text:'Isolated test transcript'}],structuredDisposition:'RPC_PAYMENT_PROMISED',durationSeconds:4});expect(res.status).toBe(200);
     const saved=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,session.id)});expect(saved?.structuredDisposition).toBeNull();expect(saved?.sessionStatus).toBe('completed');
