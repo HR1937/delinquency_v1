@@ -181,11 +181,11 @@ test('verification completion reinforces the explanation and the hang-up tool ca
 });
 
 
-test('Ravi and Devang Hiren are supported without restricting verification to example names',()=>{
- for(const person of [{firstName:'Ravi',lastName:''},{firstName:'Devang',lastName:'Hiren'},{firstName:'Asha',lastName:'Rao'}]){
+test('Ravi, Devang Kamdar and Hiren are supported without restricting verification to example names',()=>{
+ for(const person of [{firstName:'Ravi',lastName:''},{firstName:'Devang',lastName:'Kamdar'},{firstName:'Hiren',lastName:''},{firstName:'Asha',lastName:'Rao'}]){
   const fullName=[person.firstName,person.lastName].filter(Boolean).join(' ');
   expect(assessBrowserName(person,{fullName,recordingConsent:true}).verified).toBe(true);
   expect(assessBrowserName(person,{fullName:'Other Person',recordingConsent:true}).verified).toBe(false);
  }
- for(const [person,native] of [[{firstName:'Ravi',lastName:''},'रवि'],[{firstName:'Devang',lastName:'Hiren'},'देवांग हिरेन']] as const)expect(assessBrowserName(person,{fullName:native}).nextAction).toBe('ask_spelling');
+ for(const [person,native] of [[{firstName:'Ravi',lastName:''},'रवि'],[{firstName:'Devang',lastName:'Kamdar'},'देवांग कामदार'],[{firstName:'Hiren',lastName:''},'हिरेन']] as const)expect(assessBrowserName(person,{fullName:native}).nextAction).toBe('ask_spelling');
 });
