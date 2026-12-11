@@ -110,7 +110,7 @@ test('the previous exact-attempt prompt clause is removed rather than left in co
 });
 test('verification cannot automatically interrupt letters with a request-start acknowledgement',()=>{
  const tools=browserTools('https://example.invalid/callback');
- expect(tools.find(t=>t.function.name==='verify_identity')?.messages).toEqual([{type:'request-start',content:''}]);
+ expect(tools.find(t=>t.function.name==='verify_identity')?.messages.filter(m=>m.type==='request-start')).toEqual([{type:'request-start',content:''}]);
  expect(tools.find(t=>t.function.name==='send_payment_link')?.messages[0].content).toContain('send that text');
 });
 
@@ -154,4 +154,28 @@ test('joined clipped HTTVIPUR preserves the close first name and needs only the 
  const a=assessBrowserName(expected,{fullName:'HTTVIPUR',recordingConsent:true});expect(a.nameCheckState.firstConfirmed).toBe(true);
  const b=assessBrowserName(expected,{spelledLastName:'P-U-R-O-H-I-T'},advance(a));expect(b.verified).toBe(true);expect(b.nextAction).toBe('continue');
  const bad=assessBrowserName(expected,{fullName:'Other Person',recordingConsent:true});expect(bad.closingMessage).toContain('audio');expect(bad.message).toContain('endCall');
+});
+
+
+test('a Devanagari full-name transcription gets one English spelling clarification, not a wrong-person rejection',()=>{
+ const r=assessBrowserName(expected,{fullName:'हेतवे पुरोहित'},{},'हेतवे पुरोहित.','native-turn');
+ expect(r.verified).toBe(false);expect(r.nextAction).toBe('ask_spelling');expect(r.nameVerificationAttempts).toBe(0);
+ expect(assessBrowserName(expected,{fullName:'हेतवे पुरोहित'},advance(r),'हेतवे पुरोहित.','native-turn').nextAction).toBe('await_reply');expect(r.message).toContain('English letters');
+ const corrected=assessBrowserName(expected,{fullName:'Hetvi Purohit'},advance(r),'Hetvi Purohit','corrected-turn');
+ expect(corrected.nameMatches).toBe(true);expect(corrected.verified).toBe(false);expect(corrected.nextAction).toBe('ask_recording_permission');
+ expect(assessBrowserName(expected,{recordingConsent:true},advance(corrected),'Yes, you have my permission.','consent-turn').verified).toBe(true);
+});
+
+test('native-script recovery remains bounded and never accepts a model-supplied transliteration without clarification',()=>{
+ const r=assessBrowserName(expected,{fullName:'Hetvi Purohit',recordingConsent:true},{},'हेतवे पुरोहित','native-turn');
+ expect(r.verified).toBe(false);expect(r.nextAction).toBe('ask_spelling');
+ const again=assessBrowserName(expected,{fullName:'हेतवे पुरोहित'},advance(r),'हेतवे पुरोहित','second-turn');
+ expect(again.nextAction).toBe('end_call');expect(again.closingMessage).toContain('audio');
+});
+
+
+test('verification completion reinforces the explanation and the hang-up tool cannot replace it with a generic goodbye',()=>{
+ const tools=browserTools('https://example.invalid/callback');
+ expect(tools.find(t=>t.function.name==='verify_identity')?.messages.find(m=>m.type==='request-complete')).toMatchObject({role:'system',content:expect.stringContaining('closingMessage')});
+ expect(tools.find(t=>t.type==='endCall')?.messages).toEqual([{type:'request-start',content:''}]);
 });

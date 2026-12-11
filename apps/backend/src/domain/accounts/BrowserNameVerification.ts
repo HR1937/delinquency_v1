@@ -82,6 +82,7 @@ export function assessBrowserName(expected:ExpectedName,response:Record<string,a
   else if(key(full)===key(last)){suppliedLast=full;}
   else{const parts=full.replace(/,/g,' ').trim().split(/\s+/),n=first.trim().split(/\s+/).length;suppliedFirst=parts.slice(0,n).join(' ');suppliedLast=parts.slice(n).join(' ');}
  }
+ const nativeNameScriptMismatch=!nativeSpelling&&!response.spelledFirstName&&!response.spelledLastName&&[full,suppliedFirst,suppliedLast,providerUtterance].some(v=>/[\p{Script=Devanagari}\p{Script=Arabic}]/u.test(v));
  const valid=(v:string)=>!!key(v)&&v.length<=200;
  const inputKey=createHash('sha256').update(JSON.stringify([key(suppliedFirst),key(suppliedLast),response.recordingConsent,response.notBorrower,response.declinedVerification])).digest('hex');
  const turn=providerTurn||inputKey,duplicate=state.lastTurn===turn;
@@ -90,7 +91,7 @@ export function assessBrowserName(expected:ExpectedName,response:Record<string,a
  const threshold=clarified>0&&newReply&&hasInput?policy.afterClarification:policy.accept;
  let fragment=false;
  for(const [value,wanted,part,spelled] of [[suppliedFirst,first,'first',!!response.spelledFirstName],[suppliedLast,last,'last',!!response.spelledLastName]] as const){
-  if(!value)continue;
+  if(!value||nativeNameScriptMismatch)continue;
   if((spelled||state.pendingField)&&/[\p{Script=Devanagari}\p{Script=Arabic}]/u.test(value)){fragment=true;continue;}
   if((spelled||hasSpelling)&&key(value).length<=2&&key(wanted).length>key(value).length){fragment=true;continue;}
   const digits=(v:string)=>(key(v).match(/\d+/g)||[]).join('');
@@ -99,21 +100,22 @@ export function assessBrowserName(expected:ExpectedName,response:Record<string,a
  }
  // Once a fuzzy match is accepted after clarification, a consent-only turn must not downgrade it.
  const fullScore=suppliedFirst&&suppliedLast?nameSimilarity(suppliedFirst+suppliedLast,first+last):0;
- const wholeNameAccepted=!fragment&&!response.spelledFirstName&&!response.spelledLastName&&!!suppliedFirst&&!!suppliedLast&&firstScore>=policy.clearlyDifferent&&lastScore>=policy.clearlyDifferent&&fullScore>=policy.acceptFullName;
+ const wholeNameAccepted=!nativeNameScriptMismatch&&!fragment&&!response.spelledFirstName&&!response.spelledLastName&&!!suppliedFirst&&!!suppliedLast&&firstScore>=policy.clearlyDifferent&&lastScore>=policy.clearlyDifferent&&fullScore>=policy.acceptFullName;
  const firstConfirmed=wholeNameAccepted||firstScore>=threshold||state.firstConfirmed===true&&(!suppliedFirst||duplicate);
  const lastConfirmed=wholeNameAccepted||!key(last)||lastScore>=threshold||state.lastConfirmed===true&&(!suppliedLast||duplicate);
- const nameMatches=!!key(first)&&firstConfirmed&&lastConfirmed;
+ const nameMatches=!nativeNameScriptMismatch&&!!key(first)&&firstConfirmed&&lastConfirmed;
  const recordingRefusal=/\b(?:do not|don't)\s+(?:consent|agree)\b|\b(?:do not|don't|stop)\s+record(?:ing)?\b/i.test(providerUtterance);
  const wrongPerson=/^\s*(?:no[, ]+)?(?:i(?:'m| am) not (?:the borrower|the account holder)|you (?:have |have got |got )?(?:the )?wrong (?:person|number))/i.test(providerUtterance);
  const consentDeclined=recordingRefusal||response.recordingConsent===false||(response.recordingConsent===undefined&&prior.recordingConsentDeclined===true);
  const consent=!consentDeclined&&(response.recordingConsent===true||prior.recordingConsent===true);
  const stopped=wrongPerson||response.notBorrower===true||response.declinedVerification===true||consentDeclined;
  const verified=nameMatches&&consent&&!stopped;
- const clearMismatch=!fragment&&hasInput&&(suppliedFirst&&firstScore<policy.clearlyDifferent||suppliedLast&&lastScore<policy.clearlyDifferent);
+ const clearMismatch=!nativeNameScriptMismatch&&!fragment&&hasInput&&(suppliedFirst&&firstScore<policy.clearlyDifferent||suppliedLast&&lastScore<policy.clearlyDifferent);
  const missingFields=[...(!firstConfirmed?['firstName']:[]),...(!lastConfirmed?['lastName']:[])];
  let nextAction:string;
  if(stopped)nextAction='end_call';
  else if(verified)nextAction='continue';
+ else if(nativeNameScriptMismatch)nextAction=duplicate?'await_reply':clarified>=policy.maxClarifications||questions>=policy.maxNameQuestions?'end_call':'ask_spelling';
  else if(fragment)nextAction='await_spelling';
  else if(nameMatches)nextAction=duplicate?'await_reply':permissions>=policy.maxPermissionQuestions?'end_call':'ask_recording_permission';
  else if(clearMismatch)nextAction='end_call';
@@ -125,9 +127,9 @@ export function assessBrowserName(expected:ExpectedName,response:Record<string,a
  const askName=['ask_name','ask_first_name','ask_last_name','ask_spelling'].includes(nextAction);
  const askSpelling=nextAction==='ask_spelling';
  const pendingField=missingFields.length===1?(missingFields[0]==='firstName'?'first':'last'):null;
- const message=verified?'Name similarity and recording permission accepted. Call get_borrower_context now; do not ask for names again.':stopped?'Respect the wrong-person statement or refusal. Disclose no account details and end politely.':nextAction==='end_call'?'The name is clearly different or the single clarification budget is exhausted. Do not ask for spelling again. Disclose no account details. Before ending, say: I am sorry, I could not reliably confirm your name from the audio, so I cannot discuss private account details. Thank you for your patience. Speak this explanation in full before calling endCall. Do not silently hang up or blame the caller.':nextAction==='await_spelling'?'Only a letter fragment was received. Remain silent and let the caller finish. Do not say thank you after letters, repeat a question or reset confirmed name parts.':nextAction==='await_reply'?'This turn was already evaluated. Do not ask the question again or call verify_identity repeatedly. Wait for a new caller reply.':nextAction==='ask_recording_permission'?'The name is accepted. Ask once for explicit permission to continue this recorded conversation; do not ask for either name again.':nextAction==='ask_first_name'?'Ask only for the first name; retain the surname.':nextAction==='ask_last_name'?'Ask only for the surname; retain the first name.':nextAction==='ask_name'?'Ask once for the full name; a general go-ahead is not a name.':'One brief clarification is allowed for only the unconfirmed name part. Do not restart verification or repeatedly ask for both names. Accept the next sufficiently similar correction; otherwise stop politely.';
- const attempts=Number(prior.nameVerificationAttempts||0)+(hasInput&&!nameMatches&&!fragment&&newReply&&((suppliedFirst&&!firstConfirmed)||(suppliedLast&&!lastConfirmed))?1:0);
+ const message=nativeNameScriptMismatch&&nextAction==='ask_spelling'?'The name was transcribed in a different script; do not treat that as a wrong person or guess the Latin name. Ask once: Please spell your full name using English letters so I can confirm I heard it correctly. Keep any existing recording permission and wait for the reply.':verified?'Name similarity and recording permission accepted. Call get_borrower_context now; do not ask for names again.':stopped?'Respect the wrong-person statement or refusal. Disclose no account details and end politely.':nextAction==='end_call'?'The name is clearly different or the single clarification budget is exhausted. Do not ask for spelling again. Disclose no account details. Before ending, say: I am sorry, I could not reliably confirm your name from the audio, so I cannot discuss private account details. Thank you for your patience. Speak this explanation in full before calling endCall. Do not silently hang up or blame the caller.':nextAction==='await_spelling'?'Only a letter fragment was received. Remain silent and let the caller finish. Do not say thank you after letters, repeat a question or reset confirmed name parts.':nextAction==='await_reply'?'This turn was already evaluated. Do not ask the question again or call verify_identity repeatedly. Wait for a new caller reply.':nextAction==='ask_recording_permission'?'The name is accepted. Ask once for explicit permission to continue this recorded conversation; do not ask for either name again.':nextAction==='ask_first_name'?'Ask only for the first name; retain the surname.':nextAction==='ask_last_name'?'Ask only for the surname; retain the first name.':nextAction==='ask_name'?'Ask once for the full name; a general go-ahead is not a name.':'One brief clarification is allowed for only the unconfirmed name part. Do not restart verification or repeatedly ask for both names. Accept the next sufficiently similar correction; otherwise stop politely.';
+ const attempts=Number(prior.nameVerificationAttempts||0)+(hasInput&&!nativeNameScriptMismatch&&!nameMatches&&!fragment&&newReply&&((suppliedFirst&&!firstConfirmed)||(suppliedLast&&!lastConfirmed))?1:0);
  return {verified,nameMatches,...(verified?{acceptedName:[first,last].filter(Boolean).join(' ')}:{}),recordingConsent:consent,recordingConsentDeclined:consentDeclined,...(nextAction==='end_call'&&!stopped?{closingMessage:'I’m sorry, I couldn’t reliably confirm your name from the audio, so I can’t discuss private account details. Thank you for your patience.'}:{}),nameVerificationAttempts:attempts,nextAction,missingFields,canRetry:askName||nextAction==='ask_recording_permission',usedProviderSpellingCorrection,
   nameSimilarity:{full:Math.round(fullScore*100),wholeNameAccepted,first:Math.round(firstScore*100),last:Math.round(lastScore*100),acceptanceThreshold:Math.round(threshold*100),metric:'normalized_edit_similarity_not_transcriber_confidence'},
-  nameCheckState:{policyVersion:3,firstConfirmed,lastConfirmed,firstScore,lastScore,lastTurn:turn,clarificationCount:clarified+(askSpelling?1:0),nameQuestions:questions+(askName?1:0),permissionQuestions:permissions+(nextAction==='ask_recording_permission'?1:0),pendingField},message};
+  nameCheckState:{policyVersion:4,firstConfirmed,lastConfirmed,firstScore,lastScore,lastTurn:turn,clarificationCount:clarified+(askSpelling?1:0),nameQuestions:questions+(askName?1:0),permissionQuestions:permissions+(nextAction==='ask_recording_permission'?1:0),pendingField},message};
 }
