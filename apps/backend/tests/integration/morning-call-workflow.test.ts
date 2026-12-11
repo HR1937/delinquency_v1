@@ -73,7 +73,7 @@ test('a new tool ID cannot repeat a failed callback on the same user turn; a new
 });
 test('the actual Vapi hang-up capability is attached with a single goodbye',()=>{
  const end=browserTools('https://example.invalid/callback').filter(t=>t.type==='endCall');
- expect(end.length).toBe(2);expect(end[0].function.name).toBe('endCall');expect(end[1].function.name).toBe('endVerificationCall');expect(end[1].messages[0].blocking).toBe(true);expect(end[1].messages[0].content).toContain('audio');expect(end[0].messages[0].content).toContain('Goodbye');
+ expect(end.length).toBe(1);expect(end[0].function.name).toBe('endCall');expect(end[0].messages[0].blocking).toBe(true);expect(end[0].messages[0].content).toContain('Goodbye');
 });
 test('an answered verification failure receives an immediate receipt and cannot be labelled no answer',async()=>{
  const s=await makeSession({verificationMethod:'browser_test_name_only',browserNameVerified:false,recordingConsent:true});

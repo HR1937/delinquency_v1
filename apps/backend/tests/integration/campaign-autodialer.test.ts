@@ -84,7 +84,7 @@ test('running confirmed team account is scoped authorization, never blanket perm
 test('Twilio trial verification is required before any provider call',async()=>{reject=true;await CampaignDialer.tick();expect(created).toHaveLength(0);});
 test('automatic call carries canonical assistant, all signed tools, summaries and real telephone transport',async()=>{
  await Promise.all([CampaignDialer.tick(),CampaignDialer.tick()]);expect(created).toHaveLength(1);
- const p=created[0];expect(p.assistantId).toBe(config.VAPI_ASSISTANT_ID);expect(p.customer.number).toBe(phone.phoneE164);expect(p.assistantOverrides.model.tools).toHaveLength(14);expect(p.assistantOverrides.model.tools.find((t:any)=>t.function?.name==='endVerificationCall')?.messages[0].blocking).toBe(true);
+ const p=created[0];expect(p.assistantId).toBe(config.VAPI_ASSISTANT_ID);expect(p.customer.number).toBe(phone.phoneE164);expect(p.assistantOverrides.model.tools).toHaveLength(13);expect(p.assistantOverrides.model.tools.filter((t:any)=>t.type==='endCall')).toHaveLength(1);
  expect(p.assistantOverrides.model.tools.find((t:any)=>t.function.name==='verify_identity').messages).toEqual([{type:'request-start',content:''}]);
  expect(p.assistantOverrides.server.url).toContain('/api/v1/webhooks/browser/');expect(p.assistantOverrides.artifactPlan.structuredOutputs[0].name).toBe('servicing_call_summary');
  expect(p.assistantOverrides.model.messages[0].content).toContain('NATURAL CONVERSATION AND ACCURATE SPEECH');

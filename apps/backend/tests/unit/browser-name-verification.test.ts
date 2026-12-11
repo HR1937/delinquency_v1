@@ -153,5 +153,5 @@ test('Hindi and Urdu English-letter spellings recover a pending first name witho
 test('joined clipped HTTVIPUR preserves the close first name and needs only the surname correction',()=>{
  const a=assessBrowserName(expected,{fullName:'HTTVIPUR',recordingConsent:true});expect(a.nameCheckState.firstConfirmed).toBe(true);
  const b=assessBrowserName(expected,{spelledLastName:'P-U-R-O-H-I-T'},advance(a));expect(b.verified).toBe(true);expect(b.nextAction).toBe('continue');
- const bad=assessBrowserName(expected,{fullName:'Other Person',recordingConsent:true});expect(bad.closingMessage).toContain('audio');expect(bad.message).toContain('endVerificationCall');
+ const bad=assessBrowserName(expected,{fullName:'Other Person',recordingConsent:true});expect(bad.closingMessage).toContain('audio');expect(bad.message).toContain('endCall');
 });
