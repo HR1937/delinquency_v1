@@ -179,3 +179,13 @@ test('verification completion reinforces the explanation and the hang-up tool ca
  expect(tools.find(t=>t.function.name==='verify_identity')?.messages.find(m=>m.type==='request-complete')).toMatchObject({role:'system',content:expect.stringContaining('closingMessage')});
  expect(tools.find(t=>t.type==='endCall')?.messages).toEqual([{type:'request-start',content:''}]);
 });
+
+
+test('Ravi and Devang Hiren are supported without restricting verification to example names',()=>{
+ for(const person of [{firstName:'Ravi',lastName:''},{firstName:'Devang',lastName:'Hiren'},{firstName:'Asha',lastName:'Rao'}]){
+  const fullName=[person.firstName,person.lastName].filter(Boolean).join(' ');
+  expect(assessBrowserName(person,{fullName,recordingConsent:true}).verified).toBe(true);
+  expect(assessBrowserName(person,{fullName:'Other Person',recordingConsent:true}).verified).toBe(false);
+ }
+ for(const [person,native] of [[{firstName:'Ravi',lastName:''},'रवि'],[{firstName:'Devang',lastName:'Hiren'},'देवांग हिरेन']] as const)expect(assessBrowserName(person,{fullName:native}).nextAction).toBe('ask_spelling');
+});
