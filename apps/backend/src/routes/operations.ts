@@ -1,4 +1,7 @@
 import {isAutomaticBorrowerCallback} from '../domain/campaigns/CallbackKind';
+import {resolveMembershipContact} from '../domain/campaigns/MembershipContact';
+import {currentDpd} from '../domain/accounts/ServicingClock';
+import {sql} from 'drizzle-orm';
 import {campaignQueueOrder,queueRank} from '../domain/campaigns/QueueOrder';
 import {urgentServicingRequests,readUrgentServicingRequest} from '../domain/servicing/UrgentServicing';
 import {CampaignDialer,startAutomaticCampaign} from '../jobs/CampaignDialer';
@@ -18,6 +21,22 @@ import { isReferenceAccount,isBrowserTestAccount,matchesAccountScope } from '../
 
 export const operationsRoutes = new Hono();
 operationsRoutes.use('*', requireOperatorAuth);
+operationsRoutes.post('/accounts/:id/campaign',async c=>{
+ const body=await c.req.json(),id=c.req.param('id');
+ if(!body.toCampaignId||body.toCampaignId===body.fromCampaignId)return c.json({error:'Choose a different matching campaign.'},422);
+ try{await db.transaction(async tx=>{
+  await tx.execute(sql`SELECT id FROM loans WHERE id=${id} FOR UPDATE`);
+  const loan=await tx.query.loans.findFirst({where:(l,{eq})=>eq(l.id,id)}),target=await tx.query.campaigns.findFirst({where:(p,{eq})=>eq(p.id,body.toCampaignId)});
+  if(!loan||!target||['archived','completed'].includes(target.status))throw new Error('Account or destination campaign unavailable.');
+  const phones=await tx.query.phoneNumbers.findMany({where:(p,{eq})=>eq(p.loanId,id)});
+  const existing=await tx.query.campaignMembers.findFirst({where:(m,{and,eq})=>and(eq(m.loanId,id),eq(m.campaignId,target.id))});
+  const phoneId=resolveMembershipContact({...loan,dpd:currentDpd(loan)},target,phones,body.phoneId,existing?.selectedPhoneNumberId);
+  if(existing)await tx.execute(sql`UPDATE campaign_members SET status='active',selected_phone_number_id=${phoneId},updated_at=now() WHERE id=${existing.id}`);
+  else await tx.insert(campaignMembers).values({campaignId:target.id,loanId:id,selectedPhoneNumberId:phoneId,status:'active',addedReason:'operator_campaign_move'});
+  if(body.fromCampaignId)await tx.execute(sql`UPDATE campaign_members SET status='removed',updated_at=now() WHERE loan_id=${id} AND campaign_id=${body.fromCampaignId}`);
+  await tx.insert(campaignMembershipAudit).values({campaignId:target.id,loanId:id,action:'moved',newStatus:'active',reason:'Operator moved account to its current DPD campaign.',performedBy:'operator',details:{fromCampaignId:body.fromCampaignId,phoneId}});
+ });return c.json({success:true});}catch(e){return c.json({error:(e as Error).message},422);}
+});
 operationsRoutes.get('/servicing-urgent',async c=>c.json((await urgentServicingRequests()).filter(n=>n.loan&&matchesAccountScope(n.loan,c.req.query('scope')))));
 operationsRoutes.post('/servicing-urgent/:id/read',async c=>(await readUrgentServicingRequest(c.req.param('id')))?c.json({success:true}):c.json({error:'Urgent request not found'},404));
 operationsRoutes.post('/campaigns/:id/start',async c=>{const result=await startAutomaticCampaign(c.req.param('id'));return c.json(result,result.success?200:423);});

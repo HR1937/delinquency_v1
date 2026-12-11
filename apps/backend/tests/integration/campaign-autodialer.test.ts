@@ -2,7 +2,7 @@ import {beforeAll,beforeEach,afterAll,expect,test} from 'bun:test';
 import {app} from '../../src/index';
 import {db} from '../../src/db/client';
 import {config} from '../../src/config';
-import {campaigns,campaignMembers,loans,borrowers,phoneNumbers,qaEscalationRecipients,callAttempts,conversationSessions,providerWebhookEvents,stateChangeLog,operationalSettings,callbacks,servicingOutbox} from '../../src/db/schema';
+import {campaigns,campaignMembers,loans,borrowers,phoneNumbers,qaEscalationRecipients,callAttempts,conversationSessions,providerWebhookEvents,stateChangeLog,operationalSettings,callbacks,scheduledJobs,servicingOutbox} from '../../src/db/schema';
 import {eq,inArray} from 'drizzle-orm';
 import {assertDisposableTestDatabase,cleanupTestLoans} from '../test-cleanup';
 import {CampaignDialer,campaignProvider,dialerCapacity,rankCampaignContacts,startAutomaticCampaign} from '../../src/jobs/CampaignDialer';
@@ -34,6 +34,7 @@ beforeEach(async()=>{
  controls={voiceMode:'OUTBOUND_CALLS',smsEnabled:false,campaignAutodispatchEnabled:true,effective:{outboundCalls:true,campaignAutodispatch:true,browserTesting:false,sms:false}};
  await db.delete(providerWebhookEvents).where(inArray(providerWebhookEvents.associatedAttemptId,(await db.query.callAttempts.findMany({where:(a,{eq})=>eq(a.loanId,loan.id)})).map(a=>a.id)));
  await db.delete(servicingOutbox).where(eq(servicingOutbox.loanId,loan.id));
+ await db.delete(scheduledJobs).where(eq(scheduledJobs.loanId,loan.id));
  await db.delete(callbacks).where(eq(callbacks.loanId,loan.id));
  await db.delete(conversationSessions).where(eq(conversationSessions.loanId,loan.id));
  await db.delete(callAttempts).where(eq(callAttempts.loanId,loan.id));

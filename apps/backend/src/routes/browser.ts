@@ -1,3 +1,4 @@
+import {deferBorrowerRetry} from '../domain/retry/DeferredBorrowerRetry';
 import {humanAudioMode} from '../domain/escalation/HumanHandoff';
 import {cancelSessionCallbacks,sameCallbackTimezone} from '../domain/campaigns/CallbackLifecycle';
 import {browserBridgeConfigured} from '../domain/escalation/BrowserVoiceBridge';
@@ -222,6 +223,7 @@ export async function browserToolBoundary(c: any, next: any) {
     }
     if(tool==='send-payment-link'){if(raw.channel!=='sms')return c.json({success:false,message:'Only SMS is supported.'},400);try{result=await sendPaymentInformationLink({loanId:session.loanId!,phoneId:session.phoneNumberId!,sessionId:session.id,consent:raw.consent,amount:raw.amount});}catch(error){result={success:false,message:(error as Error).message};}}
     if (tool === 'schedule-callback') {
+      if(raw.noTimeAgreed===true&&raw.specialist!==true&&identity.paymentDiscussionStopped!==true){const result=await deferBorrowerRetry(session.id,'Borrower asked to call later but supplied no exact time after one clarification.');await db.update(conversationSessions).set({toolInvocations:sql`${conversationSessions.toolInvocations} || ${JSON.stringify([{name:tool,args:raw,result,timestamp:new Date().toISOString()}])}::jsonb`}).where(eq(conversationSessions.id,session.id));return c.json(result);}
       const fail=async(payload:any,status:number)=>{const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});const result={success:false,...payload,clock:servicingClock(phone?.timezoneIana||'UTC'),instruction:'Use the exact error and current clock. Do not guess a different cause or ask for another preferred time when the submitted date was wrong. Resolve the correct agreed local time and retry it. Do not claim staff are unavailable or invent another time.'};await db.update(conversationSessions).set({toolInvocations:sql`${conversationSessions.toolInvocations} || ${JSON.stringify([{name:tool,args:raw,result,timestamp:new Date().toISOString()}])}::jsonb`}).where(eq(conversationSessions.id,session.id));return c.json(result,status);};
       const due = new Date(raw.scheduledDatetime || raw.datetime || raw.scheduledTime);
       let zone = raw.timezone;

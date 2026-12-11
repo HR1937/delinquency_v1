@@ -104,11 +104,11 @@ export async function cleanupTestLoans(loanIds: string[], campaignIds: string[] 
     await db.delete(stateChangeLog).where(inArray(stateChangeLog.loanId, loanIds));
     await db.delete(smsMessages).where(inArray(smsMessages.loanId, loanIds));
     await db.delete(scheduledJobs).where(inArray(scheduledJobs.loanId, loanIds));
-    await db.delete(conversationSessions).where(inArray(conversationSessions.loanId, loanIds));
     await db.delete(complianceEvents).where(inArray(complianceEvents.loanId, loanIds));
     await db.delete(humanEscalations).where(inArray(humanEscalations.loanId, loanIds));
     await db.delete(callbacks).where(inArray(callbacks.loanId, loanIds));
     await db.delete(ptpCommitments).where(inArray(ptpCommitments.loanId, loanIds));
+    await db.delete(conversationSessions).where(inArray(conversationSessions.loanId, loanIds));
     await db.delete(dncRecords).where(inArray(dncRecords.loanId, loanIds));
     await db.delete(v1Restrictions).where(inArray(v1Restrictions.loanId, loanIds));
     await db.delete(campaignMembers).where(inArray(campaignMembers.loanId, loanIds));

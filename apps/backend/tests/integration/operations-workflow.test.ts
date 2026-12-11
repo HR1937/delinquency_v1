@@ -77,6 +77,12 @@ describe('Operations workflows against an isolated real PostgreSQL database',()=
     const changed=await (await request('/operations/servicing-urgent?scope=all')).json();expect(changed.find((n:any)=>n.id===cb!.id)?.unread).toBe(true);
     expect((await db.query.scheduledJobs.findFirst({where:(j,{eq})=>eq(j.id,job!.id)}))?.status).toBe('awaiting_staff');
   });
+  test('campaign move preserves history and supports the same account/contact in multiple campaigns',async()=>{
+    const moved=await request(`/operations/accounts/${loan.id}/campaign`,'POST',{fromCampaignId:camp.id,toCampaignId:verifiedCamp.id,phoneId:phone.id});expect(moved.status).toBe(200);
+    const source=await db.query.campaignMembers.findFirst({where:(m,{and,eq})=>and(eq(m.loanId,loan.id),eq(m.campaignId,camp.id))});expect(source?.status).toBe('removed');
+    const rejoin=await request(`/campaigns/${camp.id}/members`,'POST',{loanId:loan.id,selectedPhoneNumberId:phone.id});expect(rejoin.status).toBe(201);
+    const both=await db.query.campaignMembers.findMany({where:(m,{and,eq})=>and(eq(m.loanId,loan.id),eq(m.status,'active'))});expect(both.some(m=>m.campaignId===camp.id)).toBe(true);expect(both.some(m=>m.campaignId===verifiedCamp.id)).toBe(true);
+  });
   test('completing a session never invents a borrower disposition',async()=>{
     const res=await request(`/browser/sessions/${session.id}`,'PATCH',{ended:true,transcript:[{role:'user',text:'Isolated test transcript'}],structuredDisposition:'RPC_PAYMENT_PROMISED',durationSeconds:4});expect(res.status).toBe(200);
     const saved=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,session.id)});expect(saved?.structuredDisposition).toBeNull();expect(saved?.sessionStatus).toBe('completed');

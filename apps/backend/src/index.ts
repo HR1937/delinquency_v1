@@ -1,3 +1,4 @@
+import {deferBorrowerRetry} from './domain/retry/DeferredBorrowerRetry';
 import {remoteConsoleOrigins} from './utils/remoteConsole';
 import {providerNameUtterance,providerNameTurnKey} from './domain/accounts/BrowserNameVerification';
 import {toolFailureDecision,recordToolFailure,guardsToolFailure} from './providers/vapi/ToolFailureRecovery';
@@ -4327,6 +4328,7 @@ app.post('/api/v1/webhooks/browser/:sessionId/:token', async (c) => {
       structuredDisposition: receipt.disposition,
       durationSeconds: Math.max(0, Math.round(Number(message.durationSeconds) || session.durationSeconds || 0)),
       sessionStatus: isFailure ? 'failed' : 'completed', endedAt: new Date(), updatedAt: new Date() }).where(eq(conversationSessions.id, session.id));
+    if(session.transportType==='PSTN'&&receipt.disposition==='NO_RPC_NO_ANSWER'){try{await deferBorrowerRetry(session.id,'Provider confirmed no answer.');}catch(error){await db.insert(humanEscalations).values({loanId:session.loanId!,conversationSessionId:session.id,reason:'RETRY_EXHAUSTED',priority:2,notes:`Cannot safely schedule a no-answer retry: ${(error as Error).message}. Servicing review required.`});}}
     if(session.loanId&&(message.analysis?.structuredData?.disposition||(session.transportType==='PSTN'&&receipt.disposition?.startsWith('NO_RPC_')))){
       try{await saveBrowserOutcome(session.id,message.analysis?.structuredData?.disposition||receipt.disposition,{...(message.analysis?.structuredData||{}),...(receipt.disposition?.startsWith('NO_RPC_')?{rpc:false}:{})},message.analysis?.summary||'');}
       catch(error){

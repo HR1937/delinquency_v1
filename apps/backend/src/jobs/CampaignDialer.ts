@@ -67,7 +67,9 @@ export class CampaignDialer {
     const loan=snapshot.loans.find(l=>l.id===member.loanId);const phone=snapshot.phones.find(p=>p.id===member.selectedPhoneNumberId&&p.loanId===member.loanId)||snapshot.phones.find(p=>p.loanId===member.loanId&&p.isPrimary);
     return {member,loan,phone,manualRank:queueRank(orders.get(member.campaignId)||[],member.id),callback:dueCallback(member),risk:loan?.priorityScore==null?null:Number(loan.priorityScore),days:member.lastContactAt?Math.floor((now.getTime()-member.lastContactAt.getTime())/86400000):null,ptpToday:!!phone?.timezoneIana&&ptps.some(p=>p.loanId===member.loanId&&p.status==='pending'&&String(p.promisedDate).slice(0,10)===localDate(now,phone.timezoneIana!))};
    }));
+   const retryHolds=await db.query.humanEscalations.findMany({where:(h,{eq})=>eq(h.reason,'RETRY_EXHAUSTED')});
    for(const item of candidates){
+    if(retryHolds.some(h=>h.loanId===item.loan?.id&&!['resolved','closed'].includes(h.status)))continue;
     if(!item.loan||!item.phone)continue;
     if(snapshot.callbacks.some(c=>c.loanId===item.loan!.id&&c.status==='scheduled'&&!isAutomaticBorrowerCallback(c)&&c.sourceType!=='QA_SCENARIO'))continue;
     const camp=camps.find(c=>c.id===item.member.campaignId)!;

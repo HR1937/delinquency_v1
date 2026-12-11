@@ -1,4 +1,5 @@
 import {browserVoiceToken,browserIdentity} from '../../src/domain/escalation/BrowserVoiceBridge';
+import {deferBorrowerRetry} from '../../src/domain/retry/DeferredBorrowerRetry';
 import {beforeAll,afterAll,test,expect} from 'bun:test';
 import twilio from 'twilio';
 import {db} from '../../src/db/client';
@@ -251,4 +252,21 @@ test('conversation history remains ongoing for the human leg after the AI transp
  const summary=await (await app.request('http://localhost/api/v1/operations/summary?scope=browser_test')).json() as any;expect(summary.activeConversations).toBeGreaterThanOrEqual(1);
  await signed(row.id,'conference-status',{...event,StatusCallbackEvent:'conference-end',CallSid:row.borrower_call_sid});
  rows=await (await app.request('http://localhost/api/v1/conversations?scope=browser_test')).json() as any[];expect(rows.find(r=>r.id===s.id).sessionStatus).toBe('completed');
+});
+
+
+test('three unspecified deferrals replace old retry plans, deduplicate replay, and create urgent review without clearing flags',async()=>{
+ await db.update(phoneNumbers).set({isVerified:true}).where(eq(phoneNumbers.id,phone.id));
+ try{
+  const a=await makeSession(),b=await makeSession(),c=await makeSession();
+  const first=await deferBorrowerRetry(a.id,'Busy without time',new Date('2026-12-08T08:30:00Z'));
+  expect(first.stage).toBe('weekday_retry');expect((await deferBorrowerRetry(a.id,'Duplicate')).count).toBe(1);
+  const second=await deferBorrowerRetry(b.id,'Still busy',new Date('2026-12-09T03:30:00Z'));expect(second.stage).toBe('weekend_retry');
+  expect((await db.query.callbacks.findFirst({where:(x,{eq})=>eq(x.id,first.callbackId)}))?.status).toBe('cancelled');
+  const final=await deferBorrowerRetry(c.id,'Still no time',new Date('2026-12-12T05:30:00Z'));expect(final.stage).toBe('human_review');
+  const review=await db.query.humanEscalations.findFirst({where:(h,{and,eq})=>and(eq(h.loanId,loan.id),eq(h.reason,'RETRY_EXHAUSTED'))});expect(review).toBeDefined();
+  const inbox=await(await app.request('http://localhost/api/v1/operations/servicing-urgent?scope=all')).json() as any[];expect(inbox.find(n=>n.id===review!.id)?.unread).toBe(true);
+  await app.request(`http://localhost/api/v1/operations/servicing-urgent/${review!.id}/read`,{method:'POST'});
+  expect((await db.query.humanEscalations.findFirst({where:(h,{eq})=>eq(h.id,review!.id)}))?.status).toBe('pending');
+ }finally{await db.update(phoneNumbers).set({isVerified:false}).where(eq(phoneNumbers.id,phone.id));}
 });
