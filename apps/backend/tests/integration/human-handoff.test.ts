@@ -116,7 +116,7 @@ test('an uncertain provider dial is never automatically repeated',async()=>{
 
 test('ending the AI session cancels ringing staff, but preserves an accepted phone handoff',async()=>{
  const first=await makeSession(),a=await startHumanHandoff(first.id,'HUMAN_REQUESTED','Fixture',undefined,true);
- await cancelPendingHandoff(first.id);expect((await getHandoff(a.id!)).status).toBe('cancelled');
+ await cancelPendingHandoff(first.id);expect((await getHandoff(a.id!)).status).toBe('cancelled');expect((await getHandoff(a.id!)).failure_reason).toBe('Assistant session ended before the representative accepted');
  const second=await makeSession(),b=await startHumanHandoff(second.id,'HUMAN_REQUESTED','Fixture',undefined,true);let row=await getHandoff(b.id!);
  await signed(row.id,'accept',{CallSid:row.human_call_sid,Digits:'1'});
  await cancelPendingHandoff(second.id);expect((await getHandoff(row.id)).status).toBe('connecting');
@@ -142,8 +142,19 @@ test('rescheduling and cancelling specialist callbacks release the exact reserve
 test('current local clock grounds tomorrow and availability returns real timestamps without dialing',async()=>{
  expect(servicingClock('Asia/Kolkata',new Date('2026-12-08T20:00:00Z')).tomorrowDate).toBe('2026-12-10');
  expect(servicingClock('America/New_York',new Date('2026-12-08T02:00:00Z')).tomorrowDate).toBe('2026-12-08');
- const s=await makeSession(),before=created.length,result=await specialistAvailability(s,{relativeDay:'tomorrow',localTime:'12:00'});
+ // Keep this availability probe clear of reservations made by earlier fixtures.
+ const s=await makeSession(),before=created.length,result=await specialistAvailability(s,{relativeDay:'tomorrow',localTime:'12:00'},new Date(Date.now()+3*86400000));
  expect(result.slots.length).toBeGreaterThan(0);expect(result.slots[0].localDate).toBe(result.clock.tomorrowDate);expect(result.slots[0].localTime).toBe('12:00');expect(Date.parse(result.slots[0].scheduledDatetime)).toBeGreaterThan(Date.now());expect(result.reserved).toBe(false);expect(created.length).toBe(before);
+});
+
+test('new browser sessions require an explicit audio choice before ringing staff',async()=>{
+ const s=await makeSession(),before=created.length;
+ await db.update(conversationSessions).set({participantContext:{...s.participantContext,requireHumanAudioChoice:true}}).where(eq(conversationSessions.id,s.id));
+ const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Choice fixture');
+ expect(result.code).toBe('TRANSFER_AUDIO_CHOICE_REQUIRED');expect(created.length).toBe(before);
+ await db.update(conversationSessions).set({participantContext:{...s.participantContext,requireHumanAudioChoice:true,humanAudioMode:'browser'}}).where(eq(conversationSessions.id,s.id));
+ const confirmed=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Choice fixture');
+ expect(confirmed.status).toBe('ringing');expect(created.length).toBe(before+1);await finish(confirmed.id!);
 });
 
 test('busy and unanswered representatives advance once in editable priority order, then stop when exhausted',async()=>{

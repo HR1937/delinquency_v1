@@ -49,3 +49,7 @@ The currently active laptop's local project takes precedence over incoming GitHu
 - Before running tests, verify `.env.test` targets an explicitly disposable local database. Never run test cleanup/seeds/reset against the shared Neon database.
 - Neither Git synchronization nor a routine code task authorizes paid calls or SMS. Keep provider credentials out of logs and Git output.
 - The separate frontend-only repository `DHRUV-PATEL1937/CompFront` is a deployment mirror, not the full project's origin. Do not change this root's origin to CompFront. If a task requires publishing that frontend, inspect/synchronize its own checkout separately and avoid including backend files or secrets.
+
+## Vapi prompt updates
+
+Use the prompt-only PATCH procedure that successfully persisted the full prompt: read the configured assistant, preserve every non-prompt setting (especially the operator-selected transcriber), patch only model.messages with the complete intended system message, then GET again and verify exact content length and SHA-256. Repeat the read after a delay to detect reversion. Record the assistant/version and hash without credentials. Do not replace an assistant with a blank dashboard template, and do not claim dashboard verification when only the API was inspected. If a dashboard draft is open, check that it is not publishing stale content. Never place calls or send SMS merely to verify a prompt update.

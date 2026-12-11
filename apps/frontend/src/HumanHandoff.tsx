@@ -48,17 +48,18 @@ export default function HumanHandoff({sessionId,api,onConnected,onActive,onHuman
   try{await api(`/handoffs/sessions/${sessionId}/audio-mode`,'POST',{audioMode:next});setMode(next);}
   catch(e:any){setError(e.message);}finally{savingChoice.current=false;setBusy(false);}
  };
- if(!handoff)return <section className="handoff-status" aria-label="Human transfer audio">
+ if(!handoff)return <section className="handoff-status" style={{position:'sticky',top:0,zIndex:20,background:'white'}} aria-label="Human transfer audio">
   <fieldset disabled={busy||!loaded}><legend>When connecting to a human, how should the borrower continue?</legend>
    <label><input type="radio" name={`human-audio-${sessionId}`} checked={mode==='browser'} onChange={()=>void choose('browser')}/> Continue in this browser</label>
    <label><input type="radio" name={`human-audio-${sessionId}`} checked={mode==='phone'} onChange={()=>void choose('phone')}/> Call the borrower’s saved phone{phoneEnding?` ending ${phoneEnding}`:''}</label>
   </fieldset>
   <p>{mode==='phone'?'After the helper accepts, the assistant disconnects and the borrower’s phone rings. Both people speak by phone. Their numbers must differ; telephone charges apply to both legs.':'The borrower stays here using the browser microphone; only the helper’s phone rings. Matching account and helper numbers are allowed.'}</p>
+  <button disabled={busy||!loaded} onClick={()=>void choose(mode)}>Confirm transfer audio choice</button><p>Confirm before requesting a representative. This choice alone does not place a call. Audio cannot be changed while a transfer is already dialing.</p>
   <small role="status">{busy?'Saving audio choice…':mode==='phone'?'Phone continuation selected.':audioReady?'Browser audio ready.':error||'Preparing browser audio…'}</small>
   {error&&<p role="alert">{error}</p>}{error&&mode==='browser'&&<button onClick={()=>{setError('');setAudioAttempt(v=>v+1);}}>Retry browser audio</button>}
  </section>;
  const labels:Record<string,string>={retry_pending:'Trying the next representative — please hold',reserved:'Selecting the representative',ringing:'Calling the representative',accepted:'Representative accepted — preparing your connection',connecting:mode==='phone'?'Calling the borrower’s phone':'Connecting browser audio',connected:'You are connected to the representative',completed:'Human conversation ended',declined:'Representative did not accept',unavailable:'Representative unavailable',failed:'The connection did not complete',unconfirmed:'Provider request needs confirmation',cancelled:'Transfer cancelled'};
- return <section className="handoff-status" role="status"><strong>{labels[handoff.status]||handoff.status}</strong><p>{handoff.staffName||'Servicing representative'}</p>
+ return <section className="handoff-status" style={{position:'sticky',top:0,zIndex:20,background:'white'}} role="status"><strong>{labels[handoff.status]||handoff.status}</strong><p>{handoff.staffName||'Servicing representative'}</p>
   {['ringing','accepted','connecting'].includes(handoff.status)&&<small>{mode==='phone'?'The helper receives a short briefing and presses 1. Then the borrower’s saved phone rings.':'Stay in this browser. The helper receives a short briefing and presses 1 before you connect.'}</small>}
   {handoff.status==='connected'&&<p>The automated assistant has left. Speak directly with the representative.</p>}
   {handoff.reason&&<p>{handoff.reason}</p>}{error&&<p role="alert">{error}</p>}

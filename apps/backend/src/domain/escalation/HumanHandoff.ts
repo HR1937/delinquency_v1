@@ -38,6 +38,7 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
  // Protected handling survives unavailable or cancelled routing; an ordinary human request is not hardship.
  if(/HARDSHIP|LOSS_MITIGATION|SAFETY|DISPUTE|LEGAL|ATTORNEY|SCRA|DECEASED/i.test(reason))await db.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||'{"paymentDiscussionStopped":true}'::jsonb`}).where(eq(conversationSessions.id,session.id));
  const existing=await latestHandoff(session.id);if(existing)return {success:!['failed','unavailable','cancelled','declined','unconfirmed'].includes(existing.status),...handoffView(existing),message:'Existing transfer request retained; no duplicate staff call was made.'};
+ if(session.transportType!=='PSTN'&&session.participantContext?.requireHumanAudioChoice===true&&!['browser','phone'].includes(session.participantContext?.humanAudioMode))return {success:false,status:'unavailable',code:'TRANSFER_AUDIO_CHOICE_REQUIRED',message:'Confirm on screen whether the borrower stays in browser audio or receives a phone call. No representative was called. Wait for that choice before retrying transfer.'};
  const phone=await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,session.phoneNumberId!)});if(!phone)throw new Error('Conversation contact missing.');
  if(!config.TWILIO_VOICE_NUMBER||!config.TWILIO_ACCOUNT_SID||!config.TWILIO_AUTH_TOKEN)throw new Error('Telephone integration is not configured.');
  if(session.transportType!=='PSTN'&&humanAudioMode(session)==='phone'){
@@ -92,9 +93,9 @@ export function conferenceXml(id:string,role:'staff'|'borrower'){
  response.dial({timeLimit:1800}).conference({participantLabel:role,startConferenceOnEnter:role==='borrower',endConferenceOnExit:true,beep:false,maxParticipants:2,record:'do-not-record',statusCallback:handoffUrl(id,'conference-status'),statusCallbackMethod:'POST',statusCallbackEvent:['start','end','join','leave']},`servicing-${id}`);
  return response.toString();
 }
-export async function cancelHandoff(row:any,clientOverride?:any,endConversation=false){
+export async function cancelHandoff(row:any,clientOverride?:any,endConversation=false,reason='Application cancelled the human connection'){
  if(!row||['completed','cancelled','failed','declined','unavailable'].includes(row.status))return;
- await db.execute(sql`UPDATE human_handoffs SET status='cancelled',updated_at=now() WHERE id=${row.id}`);
+ await db.execute(sql`UPDATE human_handoffs SET status='cancelled',failure_reason=${reason},updated_at=now() WHERE id=${row.id}`);
  await db.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)-'humanHandoffPending'`}).where(eq(conversationSessions.id,row.conversation_session_id));
  const client=clientOverride||handoffClient();
  const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,row.conversation_session_id)});
@@ -126,7 +127,7 @@ export async function reserveSpecialist(tx:any,session:any,at:Date){
 /** An ended AI call must not leave a representative ringing. Accepted transfers own their phone legs. */
 export async function cancelPendingHandoff(sessionId:string){
  const row=await latestHandoff(sessionId);
- if(row&&['reserved','ringing','retry_pending'].includes(row.status))await cancelHandoff(row,undefined,true);
+ if(row&&['reserved','ringing','retry_pending'].includes(row.status))await cancelHandoff(row,undefined,true,'Assistant session ended before the representative accepted');
 }
 
 export function servicingClock(timezone:string,now=new Date()){

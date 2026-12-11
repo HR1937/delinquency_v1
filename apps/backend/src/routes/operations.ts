@@ -1,3 +1,4 @@
+import {campaignQueueOrder,queueRank} from '../domain/campaigns/QueueOrder';
 import {CampaignDialer,startAutomaticCampaign} from '../jobs/CampaignDialer';
 import {localDate,calendarDays} from '../domain/accounts/ServicingClock';
 import {refreshServicingDates} from '../domain/accounts/ServicingClockService';
@@ -17,6 +18,8 @@ export const operationsRoutes = new Hono();
 operationsRoutes.use('*', requireOperatorAuth);
 operationsRoutes.post('/campaigns/:id/start',async c=>{const result=await startAutomaticCampaign(c.req.param('id'));return c.json(result,result.success?200:423);});
 operationsRoutes.get('/dialer',async c=>c.json({heartbeat:CampaignDialer.heartbeat,maxConcurrentCalls:config.DIALER_MAX_CONCURRENT_CALLS,minIntervalSeconds:config.DIALER_MIN_INTERVAL_SECONDS}));
+operationsRoutes.post('/campaigns/:id/queue-order',async c=>{const id=c.req.param('id');const body=await c.req.json();const members=await db.query.campaignMembers.findMany({where:(m,{and,eq})=>and(eq(m.campaignId,id),eq(m.status,'active'))});const ids=body.memberIds;if(!Array.isArray(ids)||new Set(ids).size!==ids.length||ids.length!==members.length||ids.some((v:string)=>!members.some(m=>m.id===v)))return c.json({error:'Queue order must contain every active membership exactly once. Refresh and retry.'},409);await db.insert(stateChangeLog).values({fieldName:`campaign_queue_order:${id}`,newValue:{memberIds:ids},changedBy:'operator_queue_order'});return c.json({success:true});});
+operationsRoutes.get('/handoff-history',async c=>{const [rows,staff]=await Promise.all([db.query.humanHandoffs.findMany({orderBy:(h,{desc})=>[desc(h.createdAt)],limit:100}),db.query.qaEscalationRecipients.findMany()]);return c.json(rows.map(h=>({...h,staffName:staff.find(s=>s.id===h.contactId)?.displayName,attemptedStaff:(h.attemptedContactIds as string[]||[]).map(id=>{const p=staff.find(s=>s.id===id);return p?`${p.displayName} (ending ${p.phoneE164.slice(-4)})`:'Unknown representative';})})));});
 operationsRoutes.get('/summary', async c => {
   const [allAccounts, allContacts, camps, allMembers, allSessions, allCalls, allJobs, allEscalations, allOutbox, allDnc, allHandoffs] = await Promise.all([
     db.query.loans.findMany(), db.query.phoneNumbers.findMany(), db.query.campaigns.findMany(), db.query.campaignMembers.findMany(),
@@ -67,10 +70,11 @@ operationsRoutes.get('/campaigns/:id/workspace',async c=>{
     try{eligibility=(await evaluateContact(loan.id,id,selectedPhone?.id,channel,now,undefined,snapshot)).evaluation;}catch(error){eligibility={eligible:false,reason:(error as Error).message};}
     return {...m,loan,borrower,borrowerName:borrower?`${borrower.firstName} ${borrower.lastName}`:'Not recorded',selectedPhone,phoneCount:phones.length,eligibility};
   }));
+  const savedOrder=await campaignQueueOrder(id);
   const queue=members.filter(m=>m.status==='active').map(m=>{
     const last=m.lastContactAt||m.loan.lastContactDate;
-    return {loanId:m.loanId,borrowerName:m.borrowerName,rollRateRisk:m.loan.priorityScore==null?null:Number(m.loan.priorityScore),daysSinceLastContact:last&&m.loan.servicingTimezone?Math.max(0,calendarDays(localDate(new Date(last),m.loan.servicingTimezone),localDate(now,m.loan.servicingTimezone))):null,ptpDueToday:ptps.some(p=>p.loanId===m.loanId&&p.status==='pending'&&String(p.promisedDate).slice(0,10)===((p.promisedTimezoneIana||m.loan.servicingTimezone)?localDate(now,(p.promisedTimezoneIana||m.loan.servicingTimezone)!):null)),eligibility:m.eligibility};
-  }).sort((a,b)=>(b.rollRateRisk??-1)-(a.rollRateRisk??-1)||(b.daysSinceLastContact??Number.MAX_SAFE_INTEGER)-(a.daysSinceLastContact??Number.MAX_SAFE_INTEGER)||Number(b.ptpDueToday)-Number(a.ptpDueToday)).map((m,i)=>({...m,priorityRank:i+1}));
+    return {memberId:m.id,loanId:m.loanId,borrowerName:m.borrowerName,rollRateRisk:m.loan.priorityScore==null?null:Number(m.loan.priorityScore),daysSinceLastContact:last&&m.loan.servicingTimezone?Math.max(0,calendarDays(localDate(new Date(last),m.loan.servicingTimezone),localDate(now,m.loan.servicingTimezone))):null,ptpDueToday:ptps.some(p=>p.loanId===m.loanId&&p.status==='pending'&&String(p.promisedDate).slice(0,10)===((p.promisedTimezoneIana||m.loan.servicingTimezone)?localDate(now,(p.promisedTimezoneIana||m.loan.servicingTimezone)!):null)),eligibility:m.eligibility};
+  }).sort((a,b)=>queueRank(savedOrder,a.memberId)-queueRank(savedOrder,b.memberId)||(b.rollRateRisk??-1)-(a.rollRateRisk??-1)||(b.daysSinceLastContact??Number.MAX_SAFE_INTEGER)-(a.daysSinceLastContact??Number.MAX_SAFE_INTEGER)||Number(b.ptpDueToday)-Number(a.ptpDueToday)).map((m,i)=>({...m,priorityRank:i+1}));
   return c.json({campaignId:id,members,queue,evaluatedAt:now.toISOString(),channel});
 });
 operationsRoutes.get('/readiness', async c => c.json({

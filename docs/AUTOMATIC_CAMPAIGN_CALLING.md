@@ -57,3 +57,18 @@ A read-only in-memory preview of the running authorization path found all three 
 The servicing-save error `c is not defined` came from three validation branches in the shared updateAccountAndEvaluate helper incorrectly calling route-scoped c.json. The servicing form's retained full-loan values also included the unchanged account timezone, which incorrectly invoked the timezone-correction reason requirement. The helper now throws a typed validation error, handlers map it to 400/422, and unchanged timezone values do not count as calendar corrections. A real timezone change still requires valid IANA data and correction evidence. A DPD edit without an account calendar returns a useful 422 before writes.
 
 Seven new disposable-database regressions cover the complete retained form, unchanged timezone, invalid timezone, missing calendar, missing correction evidence, documented correction and the legacy endpoint. Combined account/campaign/operations checks passed 40 tests / 154 assertions. Frontend tests passed 15 / 50 assertions. The fully mocked browser check verified the disabled explanation and mode lockout with zero page errors/provider requests. Full builds passed with the existing bundle-size warning. The first local-browser attempt could not reach a preview started inside the network sandbox; restarting that temporary preview at the same permission level resolved the test setup issue. Shared Neon records were not edited to test saving.
+
+
+## Human transfer and editable order follow-up
+
+Read-only provider inspection found the latest transfer attempted four representatives and its last leg (4331) was canceled after about two seconds, duration zero. No conference joined. This proves cancellation before a completed transfer, not that extending the 25-second configured ringing timeout alone would fix it. The exact cancellation initiator was not established. New Human Review transfer history lists attempted representatives in order and final state; it distinguishes attempts from connections. Human routing uses ascending routingRank (0 precedes 40), whereas campaign risk uses descending scores.
+
+New browser sessions require an explicit confirmed audio mode before a helper can be dialed; the transfer choice panel stays visible and explains that choosing alone makes no call. The existing transfer cannot change audio mode after dialing starts. Existing-session compatibility is retained.
+
+Campaign queue controls persist a complete active-member permutation as an append-only campaign_queue_order configuration event. The workspace and automatic dialer read the same saved order. New/unlisted members fall back to risk ordering after explicitly ordered members; eligibility, due times and capacity are never bypassed. No schema migration or live campaign reorder was performed during development.
+
+Cancellation now records its application reason rather than retaining the misleading prior retry message. Session-end cancellation is distinguished from explicit operator/tool cancellation; this improves future diagnosis without rewriting historical records.
+
+Verification: 48 focused tests passed before this diagnostic addition, including confirmed browser choice and persistent queue-order API validation. The availability test fixture was moved away from the reservation created by an earlier fixture; production availability rules were unchanged. No paid calls or SMS were made.
+
+Final verification: 63 tests passed, zero failed across seven focused backend/frontend files (234 assertions). Full contracts/backend/frontend build and standalone CompFront build passed; Vite retained its existing large-chunk warning. These checks do not establish real carrier delivery or a completed live human audio bridge.

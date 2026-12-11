@@ -77,7 +77,7 @@ browserRoutes.post('/sessions', async c => {
   const sessionId = `BROWSER-${crypto.randomUUID()}`;
   const callbackUrl = `${new URL(config.VAPI_QA_SERVER_URL).origin}/api/v1/webhooks/browser/${sessionId}/${signBrowserSession(sessionId)}`;
   const [session] = await db.insert(conversationSessions).values({ sessionId, loanId: ctx.loan.id, borrowerId: ctx.borrower.id,
-    campaignId: ctx.campaign!.id, phoneNumberId: ctx.phone.id, transportType: 'BROWSER_WEBRTC', sourceProvenance:ctx.loan.recordPurpose==='browser_test'?'browser_account_test':'live_browser', sessionStatus: 'connecting' }).returning();
+    campaignId: ctx.campaign!.id, phoneNumberId: ctx.phone.id, transportType: 'BROWSER_WEBRTC', participantContext:{requireHumanAudioChoice:true}, sourceProvenance:ctx.loan.recordPurpose==='browser_test'?'browser_account_test':'live_browser', sessionStatus: 'connecting' }).returning();
   await db.insert(stateChangeLog).values({ loanId: ctx.loan.id, sessionId, fieldName: 'conversation_session_started', newValue: { channel: 'browser', campaignId: ctx.campaign!.id }, changedBy: c.get('operatorUser' as never) || 'operator' });
   const policy=ctx.loan.recordPurpose==='browser_test'?browserPracticePolicy(canonical.data.model):null;
   return c.json({ ...(policy?{callPolicy:{firstMessage:policy.firstMessage,firstMessageMode:policy.firstMessageMode,startSpeakingPlan:policy.startSpeakingPlan,artifactPlan:policy.artifactPlan}}:{}),success: true, sessionId, conversationId: session.id, publicKey: config.VAPI_PUBLIC_KEY, assistantId: config.VAPI_ASSISTANT_ID,

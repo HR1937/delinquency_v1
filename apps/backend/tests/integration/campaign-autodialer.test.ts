@@ -10,6 +10,7 @@ import {OperationalSettingsService} from '../../src/domain/settings/OperationalS
 import {TelephoneDestinationPolicy} from '../../src/providers/twilio/TelephoneDestinationPolicy';
 import {VapiClient} from '../../src/providers/vapi/VapiClient';
 import {authorizedTelephoneContact} from '../../src/domain/accounts/AuthorizedTelephone';
+import {campaignQueueOrder} from '../../src/domain/campaigns/QueueOrder';
 let old:any,camp:any,loan:any,phone:any,recipient:any,controls:any,created:any[]=[],reject=false,fail:any=null,beforeProviderRead:(()=>Promise<void>)|null=null;
 const request=(url:string,method='POST',body:any={})=>app.request(new Request(`http://localhost/api/v1${url}`,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}));
 beforeAll(async()=>{
@@ -43,12 +44,21 @@ beforeEach(async()=>{
  const attempts=await db.query.callAttempts.findMany();config.DIALER_MAX_CONCURRENT_CALLS=dialerCapacity(attempts).active+1;
 });
 afterAll(async()=>{
+ await db.delete(stateChangeLog).where(eq(stateChangeLog.fieldName,`campaign_queue_order:${camp.id}`));
  OperationalSettingsService.getSettings=old.settings;TelephoneDestinationPolicy.check=old.check;VapiClient.getAssistant=old.assistant;campaignProvider.create=old.create;
  config.CAMPAIGN_AUTODISPATCH_ENABLED=old.ceiling;config.DIALER_MAX_CONCURRENT_CALLS=old.max;config.DIALER_MIN_INTERVAL_SECONDS=old.interval;config.TWILIO_VOICE_NUMBER=old.number;config.TWILIO_ACCOUNT_SID=old.sid;config.TWILIO_AUTH_TOKEN=old.token;config.PRODUCTION_CALLS_ENABLED=old.production;config.VAPI_PHONE_NUMBER_ID=old.phoneId;
  await cleanupTestLoans([loan.id],[camp.id]);await db.delete(qaEscalationRecipients).where(eq(qaEscalationRecipients.id,recipient.id));
  const logs=await db.query.stateChangeLog.findMany({where:(s,{eq})=>eq(s.fieldName,'campaign_automatic_calling_started')});
  for(const log of logs)if((log.newValue as any)?.campaignId===camp.id)await db.delete(stateChangeLog).where(eq(stateChangeLog.id,log.id));
  if(old.persistedSettings)await db.update(operationalSettings).set(old.persistedSettings).where(eq(operationalSettings.id,old.persistedSettings.id));
+});
+
+test('queue order API persists membership order and rejects incomplete or duplicate lists without calling',async()=>{
+ const members=await db.query.campaignMembers.findMany({where:(m,{eq})=>eq(m.campaignId,camp.id)}),ids=members.map(m=>m.id);
+ expect((await request(`/operations/campaigns/${camp.id}/queue-order`,'POST',{memberIds:[]})).status).toBe(409);
+ expect((await request(`/operations/campaigns/${camp.id}/queue-order`,'POST',{memberIds:[ids[0],ids[0]]})).status).toBe(409);
+ expect((await request(`/operations/campaigns/${camp.id}/queue-order`,'POST',{memberIds:ids})).status).toBe(200);
+ expect(await campaignQueueOrder(camp.id)).toEqual(ids);expect(created).toHaveLength(0);
 });
 test('browser mode and disabled autodispatch never invoke the telephone provider',async()=>{
  controls.effective.outboundCalls=false;await CampaignDialer.tick();expect(created).toHaveLength(0);

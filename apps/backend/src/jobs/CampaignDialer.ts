@@ -1,3 +1,4 @@
+import {campaignQueueOrder,queueRank} from '../domain/campaigns/QueueOrder';
 import {db} from '../db/client';
 import {config} from '../config';
 import {campaigns,campaignMembers,loans,callAttempts,conversationSessions,stateChangeLog,callbacks,scheduledJobs} from '../db/schema';
@@ -27,7 +28,7 @@ export function dialerCapacity(attempts:any[],now=new Date(),handoffs:any[]=[]){
  const detached=handoffs.filter(h=>['connected','reserved','ringing','accepted','connecting','unconfirmed','retry_pending'].includes(h.status)&&!active.some(a=>a.loanId===h.loanId)).length;
  return {active:active.length+detached,available:Math.max(0,config.DIALER_MAX_CONCURRENT_CALLS-active.length-detached),paced:now.getTime()-latest>=config.DIALER_MIN_INTERVAL_SECONDS*1000};
 }
-export function rankCampaignContacts(items:any[]){return items.sort((a,b)=>(b.risk??-1)-(a.risk??-1)||(b.days??Number.MAX_SAFE_INTEGER)-(a.days??Number.MAX_SAFE_INTEGER)||Number(b.ptpToday)-Number(a.ptpToday)||a.member.id.localeCompare(b.member.id));}
+export function rankCampaignContacts(items:any[]){return items.sort((a,b)=>(a.manualRank??Number.MAX_SAFE_INTEGER)-(b.manualRank??Number.MAX_SAFE_INTEGER)||(b.risk??-1)-(a.risk??-1)||(b.days??Number.MAX_SAFE_INTEGER)-(a.days??Number.MAX_SAFE_INTEGER)||Number(b.ptpToday)-Number(a.ptpToday)||a.member.id.localeCompare(b.member.id));}
 
 export async function startAutomaticCampaign(id:string){
  if(!/^[0-9a-f-]{36}$/i.test(id))return {success:false,error:'Select a valid campaign.'};
@@ -58,11 +59,12 @@ export class CampaignDialer {
    if(!capacity.available||!capacity.paced){this.heartbeat.lastResult='waiting_for_capacity_or_pacing';return;}
    this.heartbeat.blockedContacts=[];
    const camps=snapshot.campaigns.filter(c=>c.status==='running');
+   const orders=new Map(await Promise.all(camps.map(async c=>[c.id,await campaignQueueOrder(c.id)] as const)));
    const [members,ptps]=await Promise.all([db.query.campaignMembers.findMany(),db.query.ptpCommitments.findMany()]);
    const dueCallback=(m:any)=>snapshot.callbacks.find(c=>c.loanId===m.loanId&&c.status==='scheduled'&&c.sourceType!=='QA_SCENARIO'&&!c.assignedContactId&&c.callbackScheduledDatetime<=now&&(!c.phoneNumberId||c.phoneNumberId===m.selectedPhoneNumberId));
    const candidates=rankCampaignContacts(members.filter(m=>m.status==='active'&&camps.some(c=>c.id===m.campaignId)&&(!m.nextContactAt||m.nextContactAt<=now||dueCallback(m))).map(member=>{
     const loan=snapshot.loans.find(l=>l.id===member.loanId);const phone=snapshot.phones.find(p=>p.id===member.selectedPhoneNumberId&&p.loanId===member.loanId)||snapshot.phones.find(p=>p.loanId===member.loanId&&p.isPrimary);
-    return {member,loan,phone,callback:dueCallback(member),risk:loan?.priorityScore==null?null:Number(loan.priorityScore),days:member.lastContactAt?Math.floor((now.getTime()-member.lastContactAt.getTime())/86400000):null,ptpToday:!!phone?.timezoneIana&&ptps.some(p=>p.loanId===member.loanId&&p.status==='pending'&&String(p.promisedDate).slice(0,10)===localDate(now,phone.timezoneIana!))};
+    return {member,loan,phone,manualRank:queueRank(orders.get(member.campaignId)||[],member.id),callback:dueCallback(member),risk:loan?.priorityScore==null?null:Number(loan.priorityScore),days:member.lastContactAt?Math.floor((now.getTime()-member.lastContactAt.getTime())/86400000):null,ptpToday:!!phone?.timezoneIana&&ptps.some(p=>p.loanId===member.loanId&&p.status==='pending'&&String(p.promisedDate).slice(0,10)===localDate(now,phone.timezoneIana!))};
    }));
    for(const item of candidates){
     if(!item.loan||!item.phone)continue;

@@ -52,7 +52,7 @@ handoffRoutes.post('/:id/phone-ready',async c=>{
  }catch{await db.execute(sql`UPDATE human_handoffs SET status='unconfirmed',failure_reason='Borrower dial could not be confirmed; do not repeat automatically',updated_at=now() WHERE id=${row.id} AND status='connecting'`);await handoffClient().calls(row.human_call_sid).update({status:'completed'}).catch(()=>{});return c.json({error:'Borrower phone connection could not be confirmed; no automatic redial.'},502);}
 });
 handoffRoutes.post('/sessions/:id',async c=>{try{const b=await c.req.json();return c.json(await startHumanHandoff(c.req.param('id'),b.reason||'HUMAN_REQUESTED',b.notes||'Operator requested live handoff',undefined,b.phoneBridgeConsent===true));}catch(e){return c.json({error:(e as Error).message},422);}});
-handoffRoutes.post('/:id/cancel',async c=>{const body=await c.req.json().catch(()=>({}));await cancelHandoff(await getHandoff(c.req.param('id')),undefined,body.endConversation===true);return c.json({success:true});});
+handoffRoutes.post('/:id/cancel',async c=>{const body=await c.req.json().catch(()=>({}));await cancelHandoff(await getHandoff(c.req.param('id')),undefined,body.endConversation===true,'Operator or conversation tool requested cancellation');return c.json({success:true});});
 export const handoffWebhooks=new Hono();
 handoffWebhooks.use('*',async(c,next)=>{
  const body=await c.req.parseBody();const url=handoffBase()+new URL(c.req.url).pathname;
