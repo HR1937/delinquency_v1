@@ -129,3 +129,9 @@ test('read-back discloses the accepted name only after both match and recording 
  expect(assessBrowserName(expected,{fullName:'Hetvi Purohilt'}).acceptedName).toBeUndefined();
  expect(assessBrowserName(expected,{fullName:'John Smith',recordingConsent:true}).acceptedName).toBeUndefined();
 });
+
+test('a blank dashboard template cannot remove the full servicing policy or duplicate it on reapplication',()=>{
+ const p=browserPracticePolicy({messages:[{role:'system',content:'This is a blank template with minimal defaults.'}]});
+ const text=p.modelMessages[0].content;expect(text).toContain('EARLY-STAGE DELINQUENCY VOICE AGENT');expect(text).toContain('Do not announce unavailable SMS');expect(text).toContain('Never invent another surname');
+ expect(browserPracticePolicy({messages:p.modelMessages}).modelMessages).toEqual(p.modelMessages);
+});
