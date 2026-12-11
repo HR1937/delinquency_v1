@@ -32,6 +32,19 @@ export async function saveBrowserOutcome(sessionId:string, disposition:string, r
     if(session.sourceProvenance==='browser_account_test'&&!(session.participantContext as any)?.browserNameVerified&&hasAmount)throw new Error('Identity must be confirmed before recording a payment promise.');
     const loan=await tx.query.loans.findFirst({where:(l,{eq})=>eq(l.id,session.loanId!)});
     if(!loan||isReferenceAccount(loan)&&!isBrowserTestAccount(loan))throw new Error('Reference records cannot receive operational servicing outcomes.');
+    // A later callback/payment outcome must not erase an already reported hardship.
+    const previousOutcome=session.structuredOutcome as Record<string,any>|null;
+    if(previousOutcome?.hardshipType&&outcome.hardshipType===undefined){
+      outcome.hardshipType=previousOutcome.hardshipType;
+      if(outcome.borrowerStatedReason===undefined)outcome.borrowerStatedReason=previousOutcome.borrowerStatedReason;
+    }
+    const hardship=!!(typeof outcome.hardshipType==='string'&&outcome.hardshipType.trim())||disposition==='RPC_HARDSHIP_REFERRED';
+    if(hardship){
+      outcome.humanRouteRequired=true;
+      await tx.update(loans).set({hasLossMitigation:true,updatedAt:new Date()}).where(eq(loans.id,session.loanId));
+      await tx.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||'{"paymentDiscussionStopped":true}'::jsonb`}).where(eq(conversationSessions.id,session.id));
+      if(!loan.hasLossMitigation)await tx.insert(stateChangeLog).values({loanId:session.loanId,sessionId:session.sessionId,fieldName:'hardship_reported',previousValue:{hasLossMitigation:false},newValue:{hasLossMitigation:true,hardshipType:outcome.hardshipType||null,humanRouteRequired:true},reason:sanitizeText(notes),changedBy:'vapi_provider_assistant'});
+    }
     const dispute=outcome.disputeRecorded===true||disposition==='RPC_DISPUTE';
     const legal=disposition==='RPC_LEGAL_TRIGGER';
     const scra=disposition==='RPC_SCRA_PROTECTED';
@@ -75,6 +88,6 @@ export async function saveBrowserOutcome(sessionId:string, disposition:string, r
     if(priorOutbox)await tx.update(servicingOutbox).set({payload,deliveryStatus:'saved_locally',updatedAt:new Date()}).where(eq(servicingOutbox.id,priorOutbox.id));
     else await tx.insert(servicingOutbox).values({conversationSessionId:session.id,loanId:session.loanId,referenceNumber:session.sessionId,adapterTarget:loan.recordPurpose==='browser_test'?'BROWSER_TEST_ONLY':'SERVICING_SYSTEM',deliveryStatus:'saved_locally',payload});
     await tx.insert(stateChangeLog).values({loanId:session.loanId,sessionId:session.sessionId,fieldName:'browser_outcome_processed',newValue:{disposition,commitmentId,dispute,legal,scra,deliveryStatus:'saved_locally'},changedBy:'vapi_provider_assistant'});
-    return {commitmentId};
+    return {commitmentId,hardshipRecorded:hardship};
   });
 }
