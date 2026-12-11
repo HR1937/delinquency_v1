@@ -1884,7 +1884,11 @@ async function updateAccountAndEvaluate(loanId: string, body: any, operatorUser:
         isSeeded: false
       });
     } else if (!body.accountDnc && existingDnc) {
-      await db.update(dncRecords).set({ isActive: false }).where(eq(dncRecords.id, existingDnc.id));
+      await db.update(dncRecords).set({ isActive: false }).where(and(
+        eq(dncRecords.loanId, loanId),
+        eq(dncRecords.isActive, true),
+        sql`${dncRecords.scope} IN ('account', 'both')`
+      ));
     }
   }
 
