@@ -46,8 +46,18 @@ operationsRoutes.post('/campaigns/:id/queue-order',async c=>{const id=c.req.para
 operationsRoutes.get('/handoff-history',async c=>{const [rows,staff]=await Promise.all([db.query.humanHandoffs.findMany({orderBy:(h,{desc})=>[desc(h.createdAt)],limit:100}),db.query.qaEscalationRecipients.findMany()]);return c.json(rows.map(h=>({...h,staffName:staff.find(s=>s.id===h.contactId)?.displayName,attemptedStaff:(h.attemptedContactIds as string[]||[]).map(id=>{const p=staff.find(s=>s.id===id);return p?`${p.displayName} (ending ${p.phoneE164.slice(-4)})`:'Unknown representative';})})));});
 operationsRoutes.get('/summary', async c => {
   const [allAccounts, allContacts, camps, allMembers, allSessions, allCalls, allJobs, allEscalations, allOutbox, allDnc, allHandoffs] = await Promise.all([
-    db.query.loans.findMany(), db.query.phoneNumbers.findMany(), db.query.campaigns.findMany(), db.query.campaignMembers.findMany(),
-    db.query.conversationSessions.findMany(), db.query.callAttempts.findMany(), db.query.scheduledJobs.findMany(), db.query.humanEscalations.findMany(), db.query.servicingOutbox.findMany(), db.query.dncRecords.findMany(), db.query.humanHandoffs.findMany(),
+    // Keep every summary input, without transferring transcripts, provider payloads or other unused fields.
+    db.query.loans.findMany({columns:{id:true,recordPurpose:true,isSeeded:true,batchId:true,scenarioType:true}}),
+    db.query.phoneNumbers.findMany({columns:{loanId:true,isActive:true,isVerified:true}}),
+    db.query.campaigns.findMany({columns:{id:true,status:true,recordPurpose:true,name:true}}),
+    db.query.campaignMembers.findMany({columns:{loanId:true,campaignId:true,status:true}}),
+    db.query.conversationSessions.findMany({columns:{id:true,loanId:true,endedAt:true,sessionStatus:true}}),
+    db.query.callAttempts.findMany({columns:{loanId:true,isRightPartyContact:true,callStatus:true}}),
+    db.query.scheduledJobs.findMany({columns:{loanId:true,jobType:true,status:true,dueAtUtc:true}}),
+    db.query.humanEscalations.findMany({columns:{loanId:true,status:true}}),
+    db.query.servicingOutbox.findMany({columns:{loanId:true,deliveryStatus:true}}),
+    db.query.dncRecords.findMany({columns:{loanId:true,isActive:true,scope:true}}),
+    db.query.humanHandoffs.findMany({columns:{conversationSessionId:true,status:true}}),
   ]);
   const accounts = allAccounts.filter(a => matchesAccountScope(a,c.req.query('scope')));
   const ids = new Set(accounts.map(a => a.id));

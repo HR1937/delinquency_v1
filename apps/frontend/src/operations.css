@@ -53,3 +53,6 @@
 
 .ops-sidebar{overscroll-behavior:contain}.ops-sidebar nav{overscroll-behavior:contain}.account-drawer,.form-dialog,.conversation-dialog{overscroll-behavior:contain}
 @media(min-width:761px){.ops-sidebar{overflow:hidden}.ops-sidebar nav{overflow-y:auto;scrollbar-width:none}.ops-sidebar nav::-webkit-scrollbar{display:none}}
+
+.account-eligibility .eligibility-blocked{color:#9d3540;background:#fff3f4;border:1px solid #ecc5c8;border-radius:7px;padding:12px 14px}
+.voice-blockers{background:#fff3f4;border:1px solid #ecc5c8;border-radius:7px;padding:12px}.voice-blockers h3,.voice-blockers p{color:#9d3540}
