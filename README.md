@@ -2,12 +2,6 @@
 
 Bun/Hono/PostgreSQL backend and React/Vite operator console, with Vapi conversations, telephone/SMS adapters, staff handoff, and servicing outcome records.
 
-## Shared repository and two-laptop workflow
-
-Full project: https://github.com/HR1937/delinquency_v1.git (`main`). Laptop 1 uses HR1937; laptop 2 uses collaborator DHRUV-PATEL1937. Read [AGENTS.md](AGENTS.md) before modifying files. Fetch/synchronize before coding; test, commit, synchronize again, push and verify after each task. The active laptop's local content wins conflicting hunks while non-conflicting incoming work is preserved. Do not routinely force-push or discard local work.
-
-The separate frontend-only deployment repository is https://github.com/DHRUV-PATEL1937/CompFront. It is not the full project's origin.
-
 ## Set up a fresh clone
 
 ```sh
