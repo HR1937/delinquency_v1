@@ -1,3 +1,4 @@
+import {isAutomaticBorrowerCallback} from '../domain/campaigns/CallbackKind';
 import { isReferenceAccount,isBrowserTestAccount } from '../domain/accounts/RecordProvenance';
 import { db } from '../db/client';
 import {
@@ -135,6 +136,12 @@ export class DurableJobScheduler {
     const linked=job.callbackId?await db.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,job.callbackId)}):null;
     if(linked&&linked.status!=='scheduled'){
       await db.update(scheduledJobs).set({status:linked.status==='completed'?'completed':'cancelled',updatedAt:now}).where(and(eq(scheduledJobs.id,jobId),eq(scheduledJobs.status,'running')));return;
+    }
+    if(linked?.sourceType==='SPECIALIST_CALLBACK'||jobType==='SPECIALIST_CALLBACK'){
+      await db.update(scheduledJobs).set({status:'awaiting_staff',blockedAtExecutionReason:'Human callback request recorded in urgent Servicing Records. Automated dialing is not permitted for this request.',updatedAt:now}).where(eq(scheduledJobs.id,jobId));return;
+    }
+    if(linked&&isAutomaticBorrowerCallback(linked)&&linked.sourceType!=='QA_SCENARIO'){
+      await db.update(scheduledJobs).set({status:'awaiting_dispatch',blockedAtExecutionReason:'The paced automatic worker owns this borrower-requested callback, subject to telephone permission and current contact checks.',updatedAt:now}).where(eq(scheduledJobs.id,jobId));return;
     }
     if((origin&&isReferenceAccount(origin)&&!isBrowserTestAccount(origin))||jobType==='SCENARIO_TEST'||job.scheduledBy==='scenario_fixture'||linked?.sourceType==='QA_SCENARIO'){
       await db.update(scheduledJobs).set({status:'scenario_hold',blockedAtExecutionReason:'Reference or scenario work is preserved and is not eligible for operational dispatch.',updatedAt:now}).where(and(eq(scheduledJobs.id,jobId),eq(scheduledJobs.status,'running')));return;

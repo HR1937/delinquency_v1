@@ -188,7 +188,7 @@ export async function browserToolBoundary(c: any, next: any) {
       await db.insert(stateChangeLog).values({loanId:session.loanId,sessionId:session.sessionId,fieldName:'browser_practice_identity_checked',newValue:{verified:result.verified,method:'browser_test_name_only',recordingConsent:result.recordingConsent,attempt:result.nameVerificationAttempts,nextAction:result.nextAction},changedBy:'vapi_provider'});
       return c.json({success:true,execution:'evaluated',verificationLevel:'browser_test_name_only',...result});
     }
-    if(browserPractice&&!identity.browserNameVerified&&!['verify-identity','flag-compliance-event','transfer-to-agent','cancel-callback','cancel-handoff'].includes(tool)&&!(tool==='log-disposition'&&String(raw.disposition||raw.structuredOutcome?.disposition||'').startsWith('NO_RPC_'))){
+    if(browserPractice&&!identity.browserNameVerified&&!['verify-identity','flag-compliance-event','transfer-to-agent','schedule-callback','get-specialist-availability','cancel-callback','cancel-handoff'].includes(tool)&&!(tool==='log-disposition'&&String(raw.disposition||raw.structuredOutcome?.disposition||'').startsWith('NO_RPC_'))){
       return c.json({success:false,execution:'rejected',error:'BROWSER_IDENTITY_REQUIRED',message:'Ask for the full name and recording permission, then use verify_identity. Do not disclose account details.'});
     }
     if(tool==='prepare-closing'){
@@ -234,9 +234,9 @@ export async function browserToolBoundary(c: any, next: any) {
       if(due<=new Date())return fail({code:'CALLBACK_IN_PAST',message:'The submitted callback date is in the past. Resolve the agreed time using the current clock or get_specialist_availability; do not claim the requested time is unavailable.'},400);
       if(calendarDays(localDate(new Date(),zone),localDate(due,zone))>(camp?.callbackHorizonDays??7))return fail({code:'CALLBACK_BEYOND_HORIZON',message:'The submitted date exceeds the callback horizon.'},400);
       const check=await evaluateContact(session.loanId!,session.campaignId||undefined,phone.id,'browser',due);
-      const localWindow=checkC7CallingWindow({phone,channel:'telephone'} as any,due);if(!localWindow.passed)return fail({success:false,message:localWindow.reason},422);
-      const blockers=check.evaluation.checkResults.filter((g:any)=>g.result==='fail'&&!['C11_CALLBACK','C12_CAPACITY'].includes(g.check));
-      if(blockers.length)return fail({success:false,message:blockers.map((g:any)=>g.reason||g.check).join('; ')},422);
+      const localWindow=checkC7CallingWindow({phone,channel:'telephone'} as any,due);if(!localWindow.passed&&raw.specialist!==true&&identity.paymentDiscussionStopped!==true)return fail({success:false,message:localWindow.reason},422);
+      const blockers=check.evaluation.checkResults.filter((g:any)=>g.result==='fail'&&!['C8_PREFERRED_CONTACT_WINDOW','C10_COOLDOWN_CAPS','C11_CALLBACK','C12_CAPACITY'].includes(g.check));
+      if(blockers.length&&raw.specialist!==true&&identity.paymentDiscussionStopped!==true)return fail({success:false,message:blockers.map((g:any)=>g.reason||g.check).join('; ')},422);
       let cb;try{cb=await db.transaction(async tx=>{
       await tx.execute(sql`SELECT id FROM conversation_sessions WHERE id=${session.id} FOR UPDATE`);
       const existing=await tx.query.callbacks.findFirst({where:(c,{and,eq})=>and(eq(c.conversationSessionId,session.id),eq(c.callbackScheduledDatetime,due),eq(c.status,'scheduled'))});
@@ -249,7 +249,7 @@ export async function browserToolBoundary(c: any, next: any) {
       return cb;
       });
       }catch(error){return fail({code:'CALLBACK_RESERVATION_FAILED',message:(error as Error).message},422);}
-      result = { success: true, execution: 'created_locally', callbackId: cb.id, assignedContactId:cb.assignedContactId,message:'Callback request saved for the requested borrower-local time. No staff calendar was checked, no appointment is guaranteed, and no telephone call has been dispatched.' };
+      result = { success: true, execution: 'created_locally', callbackId: cb.id, assignedContactId:cb.assignedContactId,message:cb.sourceType==='SPECIALIST_CALLBACK'?'Specialist callback request saved to urgent Servicing Records for a human to call at the requested time. No staff calendar was checked and no appointment is guaranteed. The automated system will not call for this specialist request.':'Automatic borrower callback saved for the requested local time. It takes priority over ordinary preferred hours and campaign cadence, subject to telephone permission and configured contact checks. No call has been dispatched now.' };
     }
     if (tool === 'transfer-to-agent') {
       try{result=await startHumanHandoff(session.id,raw.reason||'HUMAN_REQUESTED',sanitizeText(raw.notes||'Live representative requested'),undefined,raw.phoneBridgeConsent===true,{audioMode:raw.audioMode,confirmed:raw.audioChoiceConfirmed===true});}

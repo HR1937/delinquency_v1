@@ -1,4 +1,5 @@
 import {config} from '../../config';
+import {isAutomaticBorrowerCallback} from '../campaigns/CallbackKind';
 import {authorizedTelephoneContact} from '../accounts/AuthorizedTelephone';
 import { db } from '../../db/client';
 import {currentDpd,delinquencyBucket} from '../accounts/ServicingClock';
@@ -44,6 +45,7 @@ export async function evaluateContact(loanId: string, campaignId?: string, phone
     numberDnc: dnc.some(d => d.phoneNumberId === phone.id && ['number', 'both'].includes(d.scope)),
     activeV1Restrictions: restrictions.filter(r => (!r.phoneNumberId || r.phoneNumberId === phone.id) && (!r.restrictionStart || r.restrictionStart <= now) && (!r.restrictionEnd || r.restrictionEnd > now)),
     pendingCallbacks: callbacks,
+    requestedCallbackDue:channel==='telephone'&&callbacks.some(c=>isAutomaticBorrowerCallback(c)&&c.sourceType.startsWith('BORROWER_REQUEST')&&(!c.phoneNumberId||c.phoneNumberId===phone.id)&&c.callbackScheduledDatetime<=now),
     recentCallAttempts: attempts.filter(a => a.id !== excludeAttemptId && !(channel==='browser'&&browserTest&&a.callMode==='OWNER_AUTHORIZED_TEST')),
     activeConcurrentCalls: channel === 'browser' ? sessions.filter(s => ['connecting', 'connected', 'in_progress'].includes(s.sessionStatus) && !s.endedAt && now.getTime() - s.startedAt.getTime() < 3600000).length : activeTelephone.filter(a => a.id !== excludeAttemptId && !a.endedAt).length,
   }, now);

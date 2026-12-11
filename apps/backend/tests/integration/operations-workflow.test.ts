@@ -70,7 +70,11 @@ describe('Operations workflows against an isolated real PostgreSQL database',()=
     const cb=await db.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,result.callbackId)});
     expect(cb?.sourceType).toBe('SPECIALIST_CALLBACK');expect(cb?.assignedContactId).toBeNull();expect(cb?.callbackScheduledDatetime.toISOString()).toBe(new Date(due).toISOString());
     const job=await db.query.scheduledJobs.findFirst({where:(j,{eq})=>eq(j.callbackId,result.callbackId)});expect(job?.status).toBe('awaiting_staff');
+    const inbox=await (await request('/operations/servicing-urgent?scope=all')).json();expect(inbox.find((n:any)=>n.id===cb!.id)?.unread).toBe(true);
+    expect((await request(`/operations/servicing-urgent/${cb!.id}/read`,'POST')).status).toBe(200);
+    const readInbox=await (await request('/operations/servicing-urgent?scope=all')).json();expect(readInbox.find((n:any)=>n.id===cb!.id)?.unread).toBe(false);
     expect((await request(`/callbacks/${result.callbackId}`,'PATCH',{humanReadableNote:'Keep requested time'})).status).toBe(200);
+    const changed=await (await request('/operations/servicing-urgent?scope=all')).json();expect(changed.find((n:any)=>n.id===cb!.id)?.unread).toBe(true);
     expect((await db.query.scheduledJobs.findFirst({where:(j,{eq})=>eq(j.id,job!.id)}))?.status).toBe('awaiting_staff');
   });
   test('completing a session never invents a borrower disposition',async()=>{

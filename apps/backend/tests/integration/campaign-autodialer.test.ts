@@ -141,9 +141,16 @@ test('DNC and withdrawn team verification cannot be bypassed by a running campai
 
 test('a due borrower callback overrides the ordinary campaign cadence and is dispatched only once',async()=>{
  const now=new Date();await db.update(campaignMembers).set({nextContactAt:new Date(now.getTime()+3*86400000)}).where(eq(campaignMembers.campaignId,camp.id));
- const [cb]=await db.insert(callbacks).values({loanId:loan.id,phoneNumberId:phone.id,sourceType:'OPERATOR_FOLLOWUP',callbackRequestedAt:now,callbackScheduledDatetime:new Date(now.getTime()-1000),callbackTimezoneIana:phone.timezoneIana}).returning();
+ await db.update(phoneNumbers).set({preferredContactWindowStart:'00:00',preferredContactWindowEnd:'00:01'}).where(eq(phoneNumbers.id,phone.id));
+ const [cb]=await db.insert(callbacks).values({loanId:loan.id,phoneNumberId:phone.id,sourceType:'BORROWER_REQUEST_FROM_BROWSER',callbackRequestedAt:now,callbackScheduledDatetime:new Date(now.getTime()-1000),callbackTimezoneIana:phone.timezoneIana}).returning();
  await CampaignDialer.tick();expect(created).toHaveLength(1);expect((await db.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,cb.id)}))?.status).toBe('dispatched');
  await CampaignDialer.tick();expect(created).toHaveLength(1);
+ await db.update(phoneNumbers).set({preferredContactWindowStart:null,preferredContactWindowEnd:null}).where(eq(phoneNumbers.id,phone.id));
+});
+
+test('an unassigned specialist request never becomes an automatic AI callback',async()=>{
+ const now=new Date();await db.insert(callbacks).values({loanId:loan.id,phoneNumberId:phone.id,sourceType:'SPECIALIST_CALLBACK',callbackRequestedAt:now,callbackScheduledDatetime:new Date(now.getTime()-1000),callbackTimezoneIana:phone.timezoneIana});
+ await CampaignDialer.tick();expect(created).toHaveLength(0);
 });
 test('a booked specialist callback is not replaced with an automatic AI call',async()=>{
  const now=new Date();await db.insert(callbacks).values({loanId:loan.id,phoneNumberId:phone.id,assignedContactId:recipient.id,sourceType:'OPERATOR_FOLLOWUP',callbackRequestedAt:now,callbackScheduledDatetime:new Date(now.getTime()-1000),callbackTimezoneIana:phone.timezoneIana});

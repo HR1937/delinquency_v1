@@ -1,3 +1,4 @@
+import {isAutomaticBorrowerCallback} from '../domain/campaigns/CallbackKind';
 import {campaignQueueOrder,queueRank} from '../domain/campaigns/QueueOrder';
 import {db} from '../db/client';
 import {config} from '../config';
@@ -28,7 +29,7 @@ export function dialerCapacity(attempts:any[],now=new Date(),handoffs:any[]=[]){
  const detached=handoffs.filter(h=>['connected','reserved','ringing','accepted','connecting','unconfirmed','retry_pending'].includes(h.status)&&!active.some(a=>a.loanId===h.loanId)).length;
  return {active:active.length+detached,available:Math.max(0,config.DIALER_MAX_CONCURRENT_CALLS-active.length-detached),paced:now.getTime()-latest>=config.DIALER_MIN_INTERVAL_SECONDS*1000};
 }
-export function rankCampaignContacts(items:any[]){return items.sort((a,b)=>(a.manualRank??Number.MAX_SAFE_INTEGER)-(b.manualRank??Number.MAX_SAFE_INTEGER)||(b.risk??-1)-(a.risk??-1)||(b.days??Number.MAX_SAFE_INTEGER)-(a.days??Number.MAX_SAFE_INTEGER)||Number(b.ptpToday)-Number(a.ptpToday)||a.member.id.localeCompare(b.member.id));}
+export function rankCampaignContacts(items:any[]){return items.sort((a,b)=>Number(!!b.callback)-Number(!!a.callback)||(a.manualRank??Number.MAX_SAFE_INTEGER)-(b.manualRank??Number.MAX_SAFE_INTEGER)||(b.risk??-1)-(a.risk??-1)||(b.days??Number.MAX_SAFE_INTEGER)-(a.days??Number.MAX_SAFE_INTEGER)||Number(b.ptpToday)-Number(a.ptpToday)||a.member.id.localeCompare(b.member.id));}
 
 export async function startAutomaticCampaign(id:string){
  if(!/^[0-9a-f-]{36}$/i.test(id))return {success:false,error:'Select a valid campaign.'};
@@ -58,17 +59,17 @@ export class CampaignDialer {
    const capacity=dialerCapacity(snapshot.attempts,now,await db.query.humanHandoffs.findMany());
    if(!capacity.available||!capacity.paced){this.heartbeat.lastResult='waiting_for_capacity_or_pacing';return;}
    this.heartbeat.blockedContacts=[];
-   const camps=snapshot.campaigns.filter(c=>c.status==='running');
+   const camps=snapshot.campaigns.filter(c=>['running','ready','active'].includes(c.status));
    const orders=new Map(await Promise.all(camps.map(async c=>[c.id,await campaignQueueOrder(c.id)] as const)));
    const [members,ptps]=await Promise.all([db.query.campaignMembers.findMany(),db.query.ptpCommitments.findMany()]);
-   const dueCallback=(m:any)=>snapshot.callbacks.find(c=>c.loanId===m.loanId&&c.status==='scheduled'&&c.sourceType!=='QA_SCENARIO'&&!c.assignedContactId&&c.callbackScheduledDatetime<=now&&(!c.phoneNumberId||c.phoneNumberId===m.selectedPhoneNumberId));
-   const candidates=rankCampaignContacts(members.filter(m=>m.status==='active'&&camps.some(c=>c.id===m.campaignId)&&(!m.nextContactAt||m.nextContactAt<=now||dueCallback(m))).map(member=>{
+   const dueCallback=(m:any)=>snapshot.callbacks.find(c=>c.loanId===m.loanId&&c.status==='scheduled'&&isAutomaticBorrowerCallback(c)&&c.callbackScheduledDatetime<=now&&(!c.phoneNumberId||c.phoneNumberId===m.selectedPhoneNumberId));
+   const candidates=rankCampaignContacts(members.filter(m=>m.status==='active'&&camps.some(c=>c.id===m.campaignId&&(c.status==='running'||!!dueCallback(m)))&&(!m.nextContactAt||m.nextContactAt<=now||dueCallback(m))).map(member=>{
     const loan=snapshot.loans.find(l=>l.id===member.loanId);const phone=snapshot.phones.find(p=>p.id===member.selectedPhoneNumberId&&p.loanId===member.loanId)||snapshot.phones.find(p=>p.loanId===member.loanId&&p.isPrimary);
     return {member,loan,phone,manualRank:queueRank(orders.get(member.campaignId)||[],member.id),callback:dueCallback(member),risk:loan?.priorityScore==null?null:Number(loan.priorityScore),days:member.lastContactAt?Math.floor((now.getTime()-member.lastContactAt.getTime())/86400000):null,ptpToday:!!phone?.timezoneIana&&ptps.some(p=>p.loanId===member.loanId&&p.status==='pending'&&String(p.promisedDate).slice(0,10)===localDate(now,phone.timezoneIana!))};
    }));
    for(const item of candidates){
     if(!item.loan||!item.phone)continue;
-    if(snapshot.callbacks.some(c=>c.loanId===item.loan!.id&&c.status==='scheduled'&&!!c.assignedContactId))continue;
+    if(snapshot.callbacks.some(c=>c.loanId===item.loan!.id&&c.status==='scheduled'&&!isAutomaticBorrowerCallback(c)&&c.sourceType!=='QA_SCENARIO'))continue;
     const camp=camps.find(c=>c.id===item.member.campaignId)!;
     let ctx;try{ctx=await evaluateContact(item.loan.id,camp.id,item.phone.id,'telephone',now,undefined,snapshot);}catch{continue;}
     if(!ctx.evaluation.eligible){this.heartbeat.blockedContacts.push({campaignId:camp.id,phoneEnding:item.phone.phoneE164.slice(-4),reason:ctx.evaluation.reason||ctx.evaluation.finalResult});continue;}
@@ -84,9 +85,9 @@ export class CampaignDialer {
      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('campaign-autodialer-reservation'))`);
      const [freshCamp,freshMember,attempts]=await Promise.all([tx.query.campaigns.findFirst({where:(c,{eq})=>eq(c.id,camp.id)}),tx.query.campaignMembers.findFirst({where:(m,{eq})=>eq(m.id,item.member.id)}),tx.query.callAttempts.findMany()]);
      const controls=await OperationalSettingsService.getSettings();const capacity=dialerCapacity(attempts,now,await tx.query.humanHandoffs.findMany());
-     if(freshCamp?.status!=='running'||freshMember?.status!=='active'||freshMember.nextContactAt&&freshMember.nextContactAt>now&&!item.callback||freshMember.selectedPhoneNumberId&&freshMember.selectedPhoneNumberId!==ctx.phone.id||!controls.effective.outboundCalls||!controls.effective.campaignAutodispatch||!capacity.available||!capacity.paced)return null;
+     if((!freshCamp||!(freshCamp.status==='running'||item.callback&&['ready','active'].includes(freshCamp.status)))||freshMember?.status!=='active'||freshMember.nextContactAt&&freshMember.nextContactAt>now&&!item.callback||freshMember.selectedPhoneNumberId&&freshMember.selectedPhoneNumberId!==ctx.phone.id||!controls.effective.outboundCalls||!controls.effective.campaignAutodispatch||!capacity.available||!capacity.paced)return null;
      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${ctx.loan.id}))`);
-     if(item.callback){const cb=await tx.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,item.callback!.id)});if(cb?.status!=='scheduled'||cb.callbackScheduledDatetime>now)return null;}
+     if(item.callback){const cb=await tx.query.callbacks.findFirst({where:(c,{eq})=>eq(c.id,item.callback!.id)});if(cb?.status!=='scheduled'||!isAutomaticBorrowerCallback(cb)||cb.callbackScheduledDatetime>now)return null;}
      if(attempts.some(a=>a.loanId===ctx.loan.id&&!a.endedAt&&activeDialStatuses.includes(a.callStatus)))return null;
      const fresh=await evaluateContact(ctx.loan.id,camp.id,ctx.phone.id,'telephone',now);
      if(!fresh.evaluation.eligible)return null;

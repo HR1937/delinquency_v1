@@ -271,3 +271,23 @@ describe('Scoped team telephone authorization', () => {
     expect(PreDialGate.evaluate({...authorized,recentCallAttempts:[{id:'recent',initiatedAt:new Date(),isTechnicalFailure:false}]}).eligible).toBe(false);
   });
 });
+
+
+test('requested callback overrides preferred hours and cooldown, while configured calling hours remain enforced',()=>{
+ const now=new Date('2026-12-11T15:00:00Z'),ctx=structuredClone(baseContext);
+ ctx.channel='telephone';ctx.requestedCallbackDue=true;ctx.simulatedLocalHour=14;
+ ctx.phone.preferredContactWindowStart='00:00';ctx.phone.preferredContactWindowEnd='00:01';
+ ctx.recentCallAttempts=[{id:'recent',initiatedAt:new Date(now.getTime()-60000),isTechnicalFailure:false}];
+ const result=PreDialGate.evaluate(ctx,now);
+ expect(result.checkResults.find(c=>c.check==='C8_PREFERRED_CONTACT_WINDOW')?.result).toBe('pass');
+ expect(result.checkResults.find(c=>c.check==='C10_COOLDOWN_CAPS')?.result).toBe('pass');
+ ctx.simulatedLocalHour=23;expect(PreDialGate.evaluate(ctx,now).allBlockingReasons).toContain('BLOCKED_LEGAL_CALLING_WINDOW');
+});
+
+test('specialist requests do not act as automatic callback holds',()=>{
+ const ctx=structuredClone(baseContext),now=new Date('2026-12-11T15:00:00Z');
+ ctx.pendingCallbacks=[{id:'specialist',sourceType:'SPECIALIST_CALLBACK',callbackScheduledDatetime:new Date(now.getTime()+86400000)}];
+ expect(PreDialGate.evaluate(ctx,now).checkResults.find(c=>c.check==='C11_CALLBACK')?.result).toBe('pass');
+ ctx.channel='browser';ctx.pendingCallbacks[0].sourceType='BORROWER_REQUEST_FROM_BROWSER';
+ expect(PreDialGate.evaluate(ctx,now).checkResults.find(c=>c.check==='C11_CALLBACK')?.result).toBe('pass');
+});

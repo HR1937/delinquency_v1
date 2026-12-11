@@ -3,6 +3,7 @@ import { BlockReasonEnum, type BlockReason } from '@delinquency/contracts';
 export interface PreDialContext {
   isBrowserTest?: boolean;
   isOwnerAuthorizedTelephoneTest?: boolean;
+  requestedCallbackDue?: boolean;
   channel?: 'browser' | 'telephone';
   loan: {
     id: string;
@@ -54,6 +55,8 @@ export interface PreDialContext {
   pendingCallbacks: Array<{
     id: string;
     callbackScheduledDatetime: Date;
+    sourceType?: string;
+    assignedContactId?: string|null;
   }>;
   recentCallAttempts: Array<{
     id: string;
@@ -212,6 +215,7 @@ export function checkC7CallingWindow(ctx: PreDialContext, now: Date = new Date()
 }
 
 export function checkC8Pcw(ctx: PreDialContext, now: Date = new Date()): CheckResult {
+  if(ctx.requestedCallbackDue)return {check:'C8_PREFERRED_CONTACT_WINDOW',passed:true,reason:'Explicit borrower-requested callback takes precedence over ordinary preferred hours.'};
   if (!ctx.phone.preferredContactWindowStart || !ctx.phone.preferredContactWindowEnd) {
     return { check: 'C8_PREFERRED_CONTACT_WINDOW', passed: true };
   }
@@ -350,7 +354,7 @@ export function checkC10CooldownAndCaps(ctx: PreDialContext, now: Date = new Dat
   // Check cooldown from last non-tech attempt (persisted actual attempt or QA simulated prior attempt)
   const lastAttempt = ctx.recentCallAttempts.find(a => !a.isTechnicalFailure) ||
     (ctx.simulatedPriorAttempt && !ctx.simulatedPriorAttempt.isTechnicalFailure ? ctx.simulatedPriorAttempt : null);
-  if (lastAttempt) {
+  if (lastAttempt&&!ctx.requestedCallbackDue) {
     const elapsedHours = (now.getTime() - new Date(lastAttempt.initiatedAt).getTime()) / (1000 * 60 * 60);
     const evalRes = evaluateCooldown(elapsedHours, ctx.campaign.cooldownHours);
     if (!evalRes.passed) {
@@ -367,7 +371,8 @@ export function checkC10CooldownAndCaps(ctx: PreDialContext, now: Date = new Dat
 }
 
 export function checkC11PendingCallback(ctx: PreDialContext, now: Date = new Date()): CheckResult {
-  const pendingFuture = ctx.pendingCallbacks.find(c => new Date(c.callbackScheduledDatetime) > now);
+  if(ctx.channel==='browser')return {check:'C11_CALLBACK',passed:true,reason:'A voluntary browser conversation does not dispatch or cancel a scheduled phone callback.'};
+  const pendingFuture = ctx.pendingCallbacks.find(c => c.sourceType!=='SPECIALIST_CALLBACK'&&c.sourceType!=='QA_SCENARIO'&&!c.assignedContactId&&new Date(c.callbackScheduledDatetime) > now);
   if (pendingFuture) {
     return {
       check: 'C11_CALLBACK',
