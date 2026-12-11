@@ -2,9 +2,10 @@ import {createHash} from 'node:crypto';
 
 const key=(value:string)=>value.normalize('NFKD').replace(/\p{M}/gu,'').toLocaleLowerCase('en').replace(/[^\p{L}\p{N}]/gu,'');
 const alphabet:Record<string,string>={alpha:'a',bravo:'b',charlie:'c',delta:'d',echo:'e',foxtrot:'f',golf:'g',hotel:'h',india:'i',juliet:'j',juliett:'j',kilo:'k',lima:'l',mike:'m',november:'n',oscar:'o',papa:'p',quebec:'q',romeo:'r',sierra:'s',tango:'t',uniform:'u',victor:'v',whiskey:'w',xray:'x',yankee:'y',zulu:'z',ay:'a',bee:'b',see:'c',dee:'d',ee:'e',ef:'f',gee:'g',aitch:'h',eye:'i',jay:'j',kay:'k',el:'l',em:'m',en:'n',oh:'o',pee:'p',cue:'q',ar:'r',ess:'s',tee:'t',you:'u',vee:'v',ex:'x',why:'y',zee:'z',zed:'z'};
+const nativeLetters:Record<string,string>={'एच':'h','ऐच':'h','ई':'e','इ':'e','ए':'a','टी':'t','वी':'v','आई':'i','पी':'p','यू':'u','आर':'r','ओ':'o','बी':'b','सी':'c','डी':'d','एफ':'f','जी':'g','जे':'j','के':'k','एल':'l','एम':'m','एन':'n','क्यू':'q','एस':'s','डब्ल्यू':'w','एक्स':'x','वाय':'y','ज़ेड':'z','ایچ':'h','ای':'e','اے':'a','ٹی':'t','وی':'v','آئی':'i','پی':'p','یو':'u','آر':'r','او':'o','بی':'b','سی':'c','ڈی':'d','ایف':'f','جی':'g','جے':'j','کے':'k','ایل':'l','ایم':'m','این':'n','کیو':'q','ایس':'s','ڈبلیو':'w','ایکس':'x','وائی':'y','زیڈ':'z'};
 export function decodeSpelling(value:string){
  const text=value.normalize('NFKC').toLowerCase().replace(/\b([a-z])\s+(?:as in|for)\s+[a-z]+/g,'$1').replace(/\bdouble[ -]?you\b/g,'w');
- const tokens=text.split(/[\s,.-]+/).filter(Boolean);
+ const tokens=text.split(/[\s,.-]+/).filter(Boolean).map(t=>nativeLetters[t]||t);
  if(tokens.length>1&&tokens.every(t=>/^[a-z]$/.test(t)||alphabet[t]))return tokens.map(t=>alphabet[t]||t).join('');
  return text;
 }
@@ -49,7 +50,7 @@ export function nameSimilarity(a:string,b:string){
  for(let i=0;i<x.length;i++){const next=[i+1];for(let j=0;j<y.length;j++)next.push(Math.min(next[j]+1,row[j+1]+1,row[j]+(x[i]===y[j]?0:1)));row=next;}
  return 1-row[y.length]/Math.max(x.length,y.length);
 }
-export const NAME_MATCH_POLICY={accept:0.70,afterClarification:0.60,clearlyDifferent:0.40,maxClarifications:1,maxNameQuestions:2,maxPermissionQuestions:1};
+export const NAME_MATCH_POLICY={accept:0.70,afterClarification:0.60,clearlyDifferent:0.40,acceptFullName:0.70,maxClarifications:1,maxNameQuestions:2,maxPermissionQuestions:1};
 type ExpectedName=string|{firstName:string;lastName:string};
 export function assessBrowserName(expected:ExpectedName,response:Record<string,any>,prior:Record<string,any>={},providerUtterance='',providerTurn=''){
  const words=typeof expected==='string'?expected.trim().split(/\s+/):[];
@@ -60,7 +61,8 @@ export function assessBrowserName(expected:ExpectedName,response:Record<string,a
  if(/^(?:(?:yeah|yes|okay|ok|sure)[,\s.!]*)*(?:go ahead)[\s.!]*$/i.test(full))full='';
  let suppliedFirst=typeof response.spelledFirstName==='string'?decodeSpelling(response.spelledFirstName):typeof response.firstName==='string'?response.firstName:'';
  let suppliedLast=typeof response.spelledLastName==='string'?decodeSpelling(response.spelledLastName):typeof response.lastName==='string'?response.lastName:'';
- const candidate=latestNameText(providerUtterance),hasSpelling=/\b[a-z](?:[\s.-]+[a-z]){2,}\b/i.test(providerUtterance);
+ const nativeDecoded=decodeSpelling(providerUtterance),nativeSpelling=/[\p{Script=Devanagari}\p{Script=Arabic}]/u.test(providerUtterance)&&/^[a-z]+$/.test(nativeDecoded);
+ const candidate=latestNameText(nativeSpelling?nativeDecoded:providerUtterance),hasSpelling=nativeSpelling||/\b[a-z](?:[\s.-]+[a-z]){2,}\b/i.test(providerUtterance);
  const unambiguous=candidate.trim().split(/\s+/).length<=5&&!/\b(?:my|name|first|last|is|and|for|as|in|please|thanks|thank|yes|not)\b/i.test(candidate);
  let usedProviderSpellingCorrection=false;
  if(hasSpelling&&unambiguous){
@@ -88,14 +90,17 @@ export function assessBrowserName(expected:ExpectedName,response:Record<string,a
  let fragment=false;
  for(const [value,wanted,part,spelled] of [[suppliedFirst,first,'first',!!response.spelledFirstName],[suppliedLast,last,'last',!!response.spelledLastName]] as const){
   if(!value)continue;
+  if((spelled||state.pendingField)&&/[\p{Script=Devanagari}\p{Script=Arabic}]/u.test(value)){fragment=true;continue;}
   if((spelled||hasSpelling)&&key(value).length<=2&&key(wanted).length>key(value).length){fragment=true;continue;}
   const digits=(v:string)=>(key(v).match(/\d+/g)||[]).join('');
   const score=valid(value)&&digits(value)===digits(wanted)?nameSimilarity(value,wanted):0;
   if(part==='first')firstScore=score;else lastScore=score;
  }
  // Once a fuzzy match is accepted after clarification, a consent-only turn must not downgrade it.
- const firstConfirmed=firstScore>=threshold||state.firstConfirmed===true&&(!suppliedFirst||duplicate);
- const lastConfirmed=!key(last)||lastScore>=threshold||state.lastConfirmed===true&&(!suppliedLast||duplicate);
+ const fullScore=suppliedFirst&&suppliedLast?nameSimilarity(suppliedFirst+suppliedLast,first+last):0;
+ const wholeNameAccepted=!fragment&&!response.spelledFirstName&&!response.spelledLastName&&!!suppliedFirst&&!!suppliedLast&&firstScore>=policy.clearlyDifferent&&lastScore>=policy.clearlyDifferent&&fullScore>=policy.acceptFullName;
+ const firstConfirmed=wholeNameAccepted||firstScore>=threshold||state.firstConfirmed===true&&(!suppliedFirst||duplicate);
+ const lastConfirmed=wholeNameAccepted||!key(last)||lastScore>=threshold||state.lastConfirmed===true&&(!suppliedLast||duplicate);
  const nameMatches=!!key(first)&&firstConfirmed&&lastConfirmed;
  const recordingRefusal=/\b(?:do not|don't)\s+(?:consent|agree)\b|\b(?:do not|don't|stop)\s+record(?:ing)?\b/i.test(providerUtterance);
  const wrongPerson=/^\s*(?:no[, ]+)?(?:i(?:'m| am) not (?:the borrower|the account holder)|you (?:have |have got |got )?(?:the )?wrong (?:person|number))/i.test(providerUtterance);
@@ -122,6 +127,6 @@ export function assessBrowserName(expected:ExpectedName,response:Record<string,a
  const message=verified?'Name similarity and recording permission accepted. Call get_borrower_context now; do not ask for names again.':stopped?'Respect the wrong-person statement or refusal. Disclose no account details and end politely.':nextAction==='end_call'?'The name is clearly different or the single clarification budget is exhausted. Do not ask for spelling again. Disclose no account details; end politely or offer available human assistance without claiming a transfer.':nextAction==='await_spelling'?'Only a letter fragment was received. Remain silent and let the caller finish. Do not say thank you after letters, repeat a question or reset confirmed name parts.':nextAction==='await_reply'?'This turn was already evaluated. Do not ask the question again or call verify_identity repeatedly. Wait for a new caller reply.':nextAction==='ask_recording_permission'?'The name is accepted. Ask once for explicit permission to continue this recorded conversation; do not ask for either name again.':nextAction==='ask_first_name'?'Ask only for the first name; retain the surname.':nextAction==='ask_last_name'?'Ask only for the surname; retain the first name.':nextAction==='ask_name'?'Ask once for the full name; a general go-ahead is not a name.':'One brief clarification is allowed for only the unconfirmed name part. Do not restart verification or repeatedly ask for both names. Accept the next sufficiently similar correction; otherwise stop politely.';
  const attempts=Number(prior.nameVerificationAttempts||0)+(hasInput&&!nameMatches&&!fragment&&newReply&&((suppliedFirst&&!firstConfirmed)||(suppliedLast&&!lastConfirmed))?1:0);
  return {verified,nameMatches,...(verified?{acceptedName:[first,last].filter(Boolean).join(' ')}:{}),recordingConsent:consent,recordingConsentDeclined:consentDeclined,nameVerificationAttempts:attempts,nextAction,missingFields,canRetry:askName||nextAction==='ask_recording_permission',usedProviderSpellingCorrection,
-  nameSimilarity:{first:Math.round(firstScore*100),last:Math.round(lastScore*100),acceptanceThreshold:Math.round(threshold*100),metric:'normalized_edit_similarity_not_transcriber_confidence'},
-  nameCheckState:{policyVersion:2,firstConfirmed,lastConfirmed,firstScore,lastScore,lastTurn:turn,clarificationCount:clarified+(askSpelling?1:0),nameQuestions:questions+(askName?1:0),permissionQuestions:permissions+(nextAction==='ask_recording_permission'?1:0),pendingField},message};
+  nameSimilarity:{full:Math.round(fullScore*100),wholeNameAccepted,first:Math.round(firstScore*100),last:Math.round(lastScore*100),acceptanceThreshold:Math.round(threshold*100),metric:'normalized_edit_similarity_not_transcriber_confidence'},
+  nameCheckState:{policyVersion:3,firstConfirmed,lastConfirmed,firstScore,lastScore,lastTurn:turn,clarificationCount:clarified+(askSpelling?1:0),nameQuestions:questions+(askName?1:0),permissionQuestions:permissions+(nextAction==='ask_recording_permission'?1:0),pendingField},message};
 }

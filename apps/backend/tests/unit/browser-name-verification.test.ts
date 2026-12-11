@@ -14,12 +14,12 @@ test('a consent-only follow-up preserves a previously matched full name',()=>{
  expect(assessBrowserName(expected,{recordingConsent:true},advance(name)).verified).toBe(true);
  expect(assessBrowserName(expected,{recordingConsent:true}).nextAction).toBe('ask_name');
 });
-test('spelling formats, letter names and phonetic alphabet input normalize without fuzzy authorization',()=>{
+test('spelling formats normalize and clearly different names remain rejected',()=>{
  for(const spelledFirstName of ['H-E-T-V-I','H. E. T. V. I.','H E T V I','hetvi','aitch ee tee vee eye','Hotel Echo Tango Victor India','H as in Hotel, E as in Echo, T as in Tango, V as in Victor, I as in India']){
   expect(assessBrowserName(expected,{spelledFirstName,spelledLastName:'P-U-R-O-H-I-T',recordingConsent:true}).verified).toBe(true);
  }
  expect(decodeSpelling('double you')).toBe('w');
- for(const fullName of ['Hithvi Purohit','JTVI Purohit','Hetvi Patel','Other Person','Hetvi Purohit 123'])expect(assessBrowserName(expected,{fullName,recordingConsent:true}).verified).toBe(false);
+ for(const fullName of ['Hetvi Patel','Other Person','Hetvi Purohit 123'])expect(assessBrowserName(expected,{fullName,recordingConsent:true}).verified).toBe(false);
 });
 test('latest correction in one utterance wins even if model arguments contain the old spelling',()=>{
  const result=assessBrowserName(expected,{spelledFirstName:'JTVI',spelledLastName:'PUROHIT'},{recordingConsent:true},'JTVI, P-U-R-O-H-I-T. H-E-T-V-I, P-U-R-O-H-I-T.');
@@ -29,11 +29,11 @@ test('latest correction in one utterance wins even if model arguments contain th
  const prose=assessBrowserName(expected,{spelledFirstName:'H-E-T-V-I',spelledLastName:'P-U-R-O-H-I-T',recordingConsent:true},{},'My first name is H-E-T-V-I and my last name is P-U-R-O-H-I-T.');expect(prose.verified).toBe(true);expect(prose.usedProviderSpellingCorrection).toBe(false);
 });
 test('corrected first name retains an already matched surname and earlier recording consent',()=>{
- const initial=assessBrowserName(expected,{fullName:'Hithvi Purohit',recordingConsent:true});expect(initial.missingFields).toEqual(['firstName']);expect(initial.nextAction).toBe('ask_spelling');
+ const initial=assessBrowserName(expected,{firstName:'Hithvi',recordingConsent:true},{nameCheckState:{lastConfirmed:true,lastScore:1}});expect(initial.missingFields).toEqual(['firstName']);expect(initial.nextAction).toBe('ask_spelling');
  const fixed=assessBrowserName(expected,{spelledFirstName:'H-E-T-V-I'},advance(initial));expect(fixed.verified).toBe(true);
 });
 test('duplicate tool calls wait without repeating clarification or consuming more questions',()=>{
- let r=assessBrowserName(expected,{fullName:'JTVI Purohit',recordingConsent:true},{},'','turn-1');
+ let r=assessBrowserName(expected,{firstName:'JTVI',recordingConsent:true},{nameCheckState:{lastConfirmed:true,lastScore:1}},'','turn-1');
  expect(r.nextAction).toBe('ask_spelling');
  for(let i=0;i<5;i++)r=assessBrowserName(expected,{spelledFirstName:'J-T-V-I',spelledLastName:'P-U-R-O-H-I-T'},advance(r),'','turn-1');
  expect(r.nameVerificationAttempts).toBe(1);expect(r.nextAction).toBe('await_reply');expect(r.nameCheckState.clarificationCount).toBe(1);
@@ -51,7 +51,7 @@ test('the reported Purohilt and dropped-P spellings are accepted without a spell
  const surname=assessBrowserName(expected,{spelledLastName:'U-R-O-H-I-T'},advance(partial),'U-R-O-H-I-T.','turn-last');expect(surname.verified).toBe(true);expect(surname.missingFields).toEqual([]);
 });
 test('borderline similarity gets one clarification, never an alternating first/last loop',()=>{
- const first=assessBrowserName(expected,{fullName:'JTVI Purohit',recordingConsent:true},{},'','turn-1');expect(first.nextAction).toBe('ask_spelling');expect(first.missingFields).toEqual(['firstName']);
+ const first=assessBrowserName(expected,{firstName:'JTVI',recordingConsent:true},{nameCheckState:{lastConfirmed:true,lastScore:1}},'','turn-1');expect(first.nextAction).toBe('ask_spelling');expect(first.missingFields).toEqual(['firstName']);
  const close=assessBrowserName(expected,{spelledFirstName:'J-T-V-I'},advance(first),'','turn-2');expect(close.verified).toBe(true);
  const uncertain=assessBrowserName(expected,{spelledFirstName:'X-X-X'},advance(first),'','turn-2');expect(uncertain.nextAction).toBe('end_call');expect(uncertain.canRetry).toBe(false);
 });
@@ -134,4 +134,17 @@ test('a blank dashboard template cannot remove the full servicing policy or dupl
  const p=browserPracticePolicy({messages:[{role:'system',content:'This is a blank template with minimal defaults.'}]});
  const text=p.modelMessages[0].content;expect(text).toContain('EARLY-STAGE DELINQUENCY VOICE AGENT');expect(text).toContain('Do not announce unavailable SMS');expect(text).toContain('Never invent another surname');
  expect(browserPracticePolicy({messages:p.modelMessages}).modelMessages).toEqual(p.modelMessages);
+});
+
+
+test('reported Hidve Purohit is accepted by full-name score without asking for spelling',()=>{
+ for(const fullName of ['Hidve Purohit','Hithvi Purohit']){const r=assessBrowserName(expected,{fullName,recordingConsent:true});expect(r.verified).toBe(true);expect(r.nextAction).toBe('continue');expect(r.nameSimilarity.wholeNameAccepted).toBe(true);}
+ expect(assessBrowserName(expected,{fullName:'Hidve Purohit'}).nextAction).toBe('ask_recording_permission');
+ expect(assessBrowserName(expected,{fullName:'Other Purohit',recordingConsent:true}).verified).toBe(false);
+});
+
+test('Hindi and Urdu English-letter spellings recover a pending first name without losing surname or consent',()=>{
+ const prior={recordingConsent:true,nameCheckState:{lastConfirmed:true,lastScore:1,firstScore:0.4,pendingField:'first',clarificationCount:1}};
+ for(const spelled of ['एच ई टी वी आई','ایچ ای ٹی وی آئی']){expect(decodeSpelling(spelled)).toBe('hetvi');expect(assessBrowserName(expected,{spelledFirstName:spelled},prior).verified).toBe(true);expect(assessBrowserName(expected,{spelledFirstName:'unrecognized'},prior,spelled).verified).toBe(true);}
+ expect(assessBrowserName(expected,{spelledFirstName:'अचु ए टी वी आई'},prior).nextAction).toBe('await_spelling');
 });

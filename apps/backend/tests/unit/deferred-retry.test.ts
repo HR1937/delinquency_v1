@@ -10,3 +10,5 @@ test('after two unsuccessful contacts only weekend candidates are proposed',()=>
  const c=retryCandidates(new Date('2026-12-09T03:30:00Z'),'Asia/Kolkata',2);
  expect(c.length).toBeGreaterThan(0);for(const d of c)expect(['Sat','Sun']).toContain(new Intl.DateTimeFormat('en',{timeZone:'Asia/Kolkata',weekday:'short'}).format(d));
 });
+
+test('quarter-hour timezone offsets still produce local whole-hour candidates',()=>{const c=retryCandidates(new Date('2026-12-08T08:15:00Z'),'Asia/Kathmandu',1);expect(c.length).toBeGreaterThan(0);expect(new Intl.DateTimeFormat('en',{timeZone:'Asia/Kathmandu',minute:'2-digit'}).format(c[0])).toBe('0');});

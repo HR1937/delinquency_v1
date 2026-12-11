@@ -27,9 +27,9 @@ afterAll(async()=>{
  if(loan){for(const table of [servicingOutbox,stateChangeLog,conversationSessions,phoneNumbers,borrowers] as const)await db.delete(table).where(eq((table as any).loanId,loan.id));await db.delete(loans).where(eq(loans.id,loan.id));}
  for(const file of files){if(!path.resolve(file).startsWith(path.resolve(servicingLedgerRoot)+path.sep))throw new Error('Unexpected fixture receipt path');await unlink(file).catch(()=>{});}
 });
-test('near matches request clarification; spelling correction succeeds and preserves earlier permission',async()=>{
- const s=await makeSession();
- const initial=await tool(s,'verify-identity',{method:'name',response:{fullName:'Hithvi Purohit',recordingConsent:true}});
+test('a borderline partial name requests clarification and preserves earlier permission',async()=>{
+ const s=await makeSession({nameCheckState:{lastConfirmed:true,lastScore:1}});
+ const initial=await tool(s,'verify-identity',{method:'name',response:{firstName:'Hithvi',recordingConsent:true}});
  expect(initial.verified).toBe(false);expect(initial.nextAction).toBe('ask_spelling');
  expect((await tool(s,'get-borrower-context')).error).toBe('BROWSER_IDENTITY_REQUIRED');
  const corrected=await tool(s,'verify-identity',{method:'name',response:{fullName:'Hithvi Purohit',spelledFirstName:'H-E-T-V-I',spelledLastName:'P-U-R-O-H-I-T'}});
@@ -37,9 +37,9 @@ test('near matches request clarification; spelling correction succeeds and prese
  const facts=await tool(s,'get-borrower-context');expect(facts.success).toBe(true);expect(facts.context.dpdSpoken).toBe(`${facts.context.dpd} days past due`);expect(facts.context.currencyCode).toBe('USD');expect(facts.context.pastDueAmountSpoken).toContain('US dollars');
  expect((await db.query.phoneNumbers.findFirst({where:(p,{eq})=>eq(p.id,phone.id)}))?.isVerified).toBe(false);
 });
-test('permission alone cannot invent a name and a partial or similar name never verifies',()=>{
+test('permission alone or an incomplete or clearly different name never verifies',()=>{
  expect(assessBrowserName('Hetvi Purohit',{recordingConsent:true}).nextAction).toBe('ask_name');
- for(const fullName of ['Hetvi','Hithvi Purohit','Hetvi Patel','Other Person'])expect(assessBrowserName('Hetvi Purohit',{fullName,recordingConsent:true}).verified).toBe(false);
+ for(const fullName of ['Hetvi','Hetvi Patel','Other Person'])expect(assessBrowserName('Hetvi Purohit',{fullName,recordingConsent:true}).verified).toBe(false);
  expect(assessBrowserName('Hetvi Purohit',{fullName:'H-E-T-V-I P-U-R-O-H-I-T',recordingConsent:true}).verified).toBe(true);
 });
 
@@ -112,4 +112,10 @@ test('invalid outbox content cannot produce a delivery receipt',async()=>{
 test('a number-level DNC flag is visible with its account and is not falsely labelled a scenario request',async()=>{
  await db.update(phoneNumbers).set({dnc:true}).where(eq(phoneNumbers.id,phone.id));
  try{const rows=await (await request('/compliance/dnc?scope=browser_test')).json();const record=rows.find((r:any)=>r.phoneNumberId===phone.id);expect(record.scope).toBe('number');expect(record.loan.loanNumber).toBe(loan.loanNumber);expect(record.isScenarioData).toBe(false);expect(record.requestedAt).toBeNull();}finally{await db.update(phoneNumbers).set({dnc:false}).where(eq(phoneNumbers.id,phone.id));}
+});
+
+
+test('the reported full-name transcription verifies without a spelling loop',async()=>{
+ const s=await makeSession();const result=await tool(s,'verify-identity',{method:'name',response:{fullName:'Hidve Purohit',recordingConsent:true}});
+ expect(result.verified).toBe(true);expect(result.nextAction).toBe('continue');expect(result.nameSimilarity.full).toBe(75);expect((await tool(s,'get-borrower-context')).success).toBe(true);
 });

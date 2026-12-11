@@ -9,7 +9,7 @@ export function retryCandidates(now:Date,zone:string,failures:number){
  const fmt=new Intl.DateTimeFormat('en-CA',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
  const parts=(d:Date)=>Object.fromEntries(fmt.formatToParts(d).map(p=>[p.type,p.value]));
  const last=parts(now),result:Date[]=[];
- for(let t=Math.ceil((now.getTime()+4*3600000)/3600000)*3600000;t<=now.getTime()+7*86400000;t+=1800000){
+ for(let t=Math.ceil((now.getTime()+4*3600000)/900000)*900000;t<=now.getTime()+7*86400000;t+=900000){
   const d=new Date(t),p=parts(d),weekend=['Sat','Sun'].includes(p.weekday);
   if(p.day===last.day&&p.month===last.month||p.weekday===last.weekday||Number(p.hour)===Number(last.hour)||p.minute!=='00'||![9,11,14,16,18].includes(Number(p.hour))||weekend!==(failures>=2))continue;
   result.push(d);

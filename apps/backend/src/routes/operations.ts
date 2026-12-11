@@ -91,7 +91,8 @@ operationsRoutes.get('/campaigns/:id/workspace',async c=>{
     const borrower=snapshot.borrowers.find(b=>b.id===selectedPhone?.borrowerId)||snapshot.borrowers.find(b=>b.loanId===loan.id);
     let eligibility:any;
     try{eligibility=(await evaluateContact(loan.id,id,selectedPhone?.id,channel,now,undefined,snapshot)).evaluation;}catch(error){eligibility={eligible:false,reason:(error as Error).message};}
-    return {...m,loan,borrower,borrowerName:borrower?`${borrower.firstName} ${borrower.lastName}`:'Not recorded',selectedPhone,phoneCount:phones.length,eligibility};
+    const callback=snapshot.callbacks.filter(cb=>cb.loanId===loan.id&&cb.status==='scheduled'&&isAutomaticBorrowerCallback(cb)&&(!cb.phoneNumberId||cb.phoneNumberId===selectedPhone?.id)).sort((a,b)=>a.callbackScheduledDatetime.getTime()-b.callbackScheduledDatetime.getTime())[0];
+    return {...m,nextContactAt:callback?.callbackScheduledDatetime||m.nextContactAt,nextContactSource:callback?(callback.sourceType==='BORROWER_RETRY_PLAN'?'varied_retry':'saved_callback'):'ordinary_campaign_cadence',loan,borrower,borrowerName:borrower?`${borrower.firstName} ${borrower.lastName}`:'Not recorded',selectedPhone,phoneCount:phones.length,eligibility};
   }));
   const savedOrder=await campaignQueueOrder(id);
   const queue=members.filter(m=>m.status==='active').map(m=>{
