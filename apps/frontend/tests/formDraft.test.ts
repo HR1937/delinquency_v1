@@ -12,3 +12,11 @@ test('invalid or unavailable draft storage does not erase the usable form',()=>{
   for(const raw of ['invalid','[]','null'])expect(readFormDraft({getItem:()=>raw},'key',{firstName:'Initial'})).toEqual({firstName:'Initial'});
   expect(()=>writeFormDraft({setItem:()=>{throw new Error('Unavailable');}},'key',{})).not.toThrow();
 });
+
+test('DNC checkbox opens with the saved status even when a retained draft has the opposite value',()=>{
+  const key=formDraftKey('Record account DNC change','account-one');
+  for(const accountDnc of [true,false]){
+    const storage={getItem:()=>JSON.stringify({accountDnc:!accountDnc,reason:'Retained correction evidence'})};
+    expect(readFormDraft(storage,key,{accountDnc,reason:''},['accountDnc'])).toEqual({accountDnc,reason:'Retained correction evidence'});
+  }
+});
