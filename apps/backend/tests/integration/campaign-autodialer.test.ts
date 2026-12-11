@@ -1,3 +1,4 @@
+import {evaluateContact} from '../../src/domain/eligibility/EvaluationService';
 import {beforeAll,beforeEach,afterAll,expect,test} from 'bun:test';
 import {app} from '../../src/index';
 import {db} from '../../src/db/client';
@@ -83,7 +84,7 @@ test('running confirmed team account is scoped authorization, never blanket perm
 test('Twilio trial verification is required before any provider call',async()=>{reject=true;await CampaignDialer.tick();expect(created).toHaveLength(0);});
 test('automatic call carries canonical assistant, all signed tools, summaries and real telephone transport',async()=>{
  await Promise.all([CampaignDialer.tick(),CampaignDialer.tick()]);expect(created).toHaveLength(1);
- const p=created[0];expect(p.assistantId).toBe(config.VAPI_ASSISTANT_ID);expect(p.customer.number).toBe(phone.phoneE164);expect(p.assistantOverrides.model.tools).toHaveLength(13);
+ const p=created[0];expect(p.assistantId).toBe(config.VAPI_ASSISTANT_ID);expect(p.customer.number).toBe(phone.phoneE164);expect(p.assistantOverrides.model.tools).toHaveLength(14);expect(p.assistantOverrides.model.tools.find((t:any)=>t.function?.name==='endVerificationCall')?.messages[0].blocking).toBe(true);
  expect(p.assistantOverrides.model.tools.find((t:any)=>t.function.name==='verify_identity').messages).toEqual([{type:'request-start',content:''}]);
  expect(p.assistantOverrides.server.url).toContain('/api/v1/webhooks/browser/');expect(p.assistantOverrides.artifactPlan.structuredOutputs[0].name).toBe('servicing_call_summary');
  expect(p.assistantOverrides.model.messages[0].content).toContain('NATURAL CONVERSATION AND ACCURATE SPEECH');
@@ -161,4 +162,16 @@ test('a booked specialist callback is not replaced with an automatic AI call',as
 test('a connected human conversation retains capacity after AI audio disconnects',()=>{
  expect(dialerCapacity([],new Date(),[{loanId:'human-conversation',status:'connected'}]).active).toBe(1);
  expect(dialerCapacity([],new Date(),[{loanId:'old-conversation',status:'completed'}]).active).toBe(0);
+});
+
+
+test('test frequency reset resolves daily/cycle caps without deleting calls or clearing DNC',async()=>{
+ for(let i=0;i<2;i++)await db.insert(callAttempts).values({loanId:loan.id,campaignId:camp.id,phoneNumberId:phone.id,referenceNumber:`RESET-${crypto.randomUUID()}`,callStatus:'completed',endedAt:new Date()});
+ await db.update(loans).set({contactAttemptCount:3}).where(eq(loans.id,loan.id));
+ expect((await evaluateContact(loan.id,camp.id,phone.id,'telephone')).evaluation.eligible).toBe(false);
+ expect((await request(`/operations/accounts/${loan.id}/reset-test-frequency`)).status).toBe(200);
+ expect((await evaluateContact(loan.id,camp.id,phone.id,'telephone')).evaluation.eligible).toBe(true);
+ expect((await db.query.callAttempts.findMany({where:(a,{eq})=>eq(a.loanId,loan.id)})).length).toBe(2);
+ await db.update(phoneNumbers).set({dnc:true}).where(eq(phoneNumbers.id,phone.id));expect((await evaluateContact(loan.id,camp.id,phone.id,'telephone')).evaluation.eligible).toBe(false);
+ expect(created).toHaveLength(0);
 });

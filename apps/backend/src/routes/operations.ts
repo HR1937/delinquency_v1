@@ -21,6 +21,7 @@ import { isReferenceAccount,isBrowserTestAccount,matchesAccountScope } from '../
 
 export const operationsRoutes = new Hono();
 operationsRoutes.use('*', requireOperatorAuth);
+operationsRoutes.post('/accounts/:id/reset-test-frequency',async c=>{const loan=await db.query.loans.findFirst({where:(l,{eq})=>eq(l.id,c.req.param('id'))});if(!loan||loan.recordPurpose!=='browser_test')return c.json({error:'This reset is available only for synthetic test accounts.'},422);await db.insert(stateChangeLog).values({loanId:loan.id,fieldName:'test_contact_frequency_reset',newValue:{resetAt:new Date().toISOString(),excludedAttemptIds:(await db.query.callAttempts.findMany({where:(a,{eq})=>eq(a.loanId,loan.id)})).map(a=>a.id)},reason:'Operator explicitly reset test attempt limits and cooldown; call history preserved.',changedBy:'operator'});return c.json({success:true,message:'Test frequency reset. Call history retained; no call placed.'});});
 operationsRoutes.post('/accounts/:id/campaign',async c=>{
  const body=await c.req.json(),id=c.req.param('id');
  if(!body.toCampaignId||body.toCampaignId===body.fromCampaignId)return c.json({error:'Choose a different matching campaign.'},422);
