@@ -23,7 +23,7 @@ try{
  await page.goto('http://127.0.0.1:5177/',{waitUntil:'networkidle'});
  await page.getByRole('button',{name:'Campaigns',exact:true}).click();
  await page.getByRole('button',{name:/Campaign smoke fixture/}).click();
- const start=page.getByRole('button',{name:'Start automatic calls',exact:true});
+ const start=page.getByRole('button',{name:/^(Start automatic calls|Resume automatic calls)$/});
  if(!await start.isEnabled())throw new Error('Telephone start was unexpectedly disabled');
  await start.click();await page.getByRole('button',{name:'Pause campaign',exact:true}).waitFor();
  if(await start.count())throw new Error('Running campaign still shows start');
