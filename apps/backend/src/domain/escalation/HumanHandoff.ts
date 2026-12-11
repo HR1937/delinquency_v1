@@ -14,9 +14,10 @@ export const handoffBase=()=>new URL(config.PUBLIC_BASE_URL).origin;
 export const handoffUrl=(id:string,action:string)=>`${handoffBase()}/api/v1/webhooks/handoff/${id}/${action}`;
 export function escalationPriority(reason:string){return /SAFETY|DISTRESS/i.test(reason)?1:/LEGAL|DISPUTE|DECEASED|SCRA/i.test(reason)?2:/HARDSHIP|LOSS_MITIGATION/i.test(reason)?3:4;}
 /** Private staff introduction: controlled reasons, never a raw transcript or financial identifiers. */
-export function staffBriefing(name:string,reason:string){
+export function staffBriefing(name:string,reason:string,notes=''){
  const borrower=sanitizeText(name).replace(/[\r\n\t]+/g,' ').replace(/\s+/g,' ').trim().slice(0,120)||'the borrower';
- const topic=/SAFETY|DISTRESS/i.test(reason)?'urgent personal assistance':/HARDSHIP|LOSS_MITIGATION/i.test(reason)?'help with payment difficulties':/DISPUTE/i.test(reason)?'help with an account dispute':/LEGAL|ATTORNEY|SCRA|DECEASED/i.test(reason)?'specialist account assistance':'assistance from a human representative';
+ const facts=`${reason} ${notes}`;
+ const topic=/job[ _-]?loss|lost.{0,15}job|unemploy/i.test(facts)?'hardship assistance following a reported job loss':/medical|illness|hospital/i.test(facts)?'hardship assistance following reported medical difficulties':/SAFETY|DISTRESS/i.test(reason)?'urgent personal assistance':/HARDSHIP|LOSS_MITIGATION/i.test(reason)?'help with payment difficulties':/DISPUTE/i.test(reason)?'help with an account dispute':/LEGAL|ATTORNEY|SCRA|DECEASED/i.test(reason)?'specialist account assistance':'assistance from a human representative';
  return `Mortgage servicing transfer for ${borrower}, who needs ${topic}. The borrower is not connected to you yet. Press 1 to accept the live conversation, or 2 to decline.`;
 }
 export function staffAvailable(staff:any,at:Date,durationMinutes=0){
@@ -37,7 +38,7 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
  if(!session?.loanId||!session.phoneNumberId||session.endedAt)throw new Error('An active account conversation is required.');
  // Protected handling survives unavailable or cancelled routing; an ordinary human request is not hardship.
  if(/HARDSHIP|LOSS_MITIGATION|SAFETY|DISPUTE|LEGAL|ATTORNEY|SCRA|DECEASED/i.test(reason))await db.update(conversationSessions).set({participantContext:sql`coalesce(${conversationSessions.participantContext},'{}'::jsonb)||'{"paymentDiscussionStopped":true}'::jsonb`}).where(eq(conversationSessions.id,session.id));
- const existing=await latestHandoff(session.id);if(existing)return {success:!['failed','unavailable','cancelled','declined','unconfirmed'].includes(existing.status),...handoffView(existing),message:'Existing transfer request retained; no duplicate staff call was made.'};
+ const existing=await latestHandoff(session.id);if(existing){const contact=await db.query.qaEscalationRecipients.findFirst({where:(r,{eq})=>eq(r.id,existing.contact_id)});return {success:!['failed','unavailable','cancelled','declined','unconfirmed'].includes(existing.status),...handoffView(existing),audioMode:humanAudioMode(session),staffName:contact?.displayName,message:'Existing transfer retained with its confirmed audio choice. Do not ask the audio choice again or place a duplicate call.'};}
  if(session.transportType!=='PSTN'&&spokenChoice?.confirmed===true&&['browser','phone'].includes(spokenChoice.audioMode||'')){
   await db.transaction(async tx=>{
    await tx.execute(sql`SELECT id FROM conversation_sessions WHERE id=${session!.id} FOR UPDATE`);
@@ -92,7 +93,7 @@ export async function startHumanHandoff(sessionId:string,reason:string,notes:str
   const call=await client.calls.create({from:config.TWILIO_VOICE_NUMBER,to:reserved.contact.phoneE164,url:handoffUrl(row.id,'offer'),method:'POST',timeout:25,statusCallback:handoffUrl(row.id,'staff-status'),statusCallbackMethod:'POST',statusCallbackEvent:['initiated','ringing','answered','completed']});
   await db.execute(sql`UPDATE human_handoffs SET human_call_sid=${call.sid},updated_at=now() WHERE id=${row.id}`);
   await db.insert(stateChangeLog).values({loanId:session.loanId,sessionId:session.sessionId,fieldName:'human_transfer_requested',newValue:{handoffId:row.id,staffName:reserved.contact.displayName,status:'ringing'},changedBy:'servicing_assistant'});
-  return {success:true,id:row.id,status:'ringing',staffName:reserved.contact.displayName,message:'Calling a servicing representative now. They must accept before you are connected. Do not claim a successful transfer or close this conversation while the phone rings.'};
+  return {success:true,id:row.id,status:'ringing',audioMode:humanAudioMode(session),staffName:reserved.contact.displayName,message:humanAudioMode(session)==='phone'?'Phone continuation confirmed. Calling the helper first for a private briefing; after acceptance the saved borrower phone is connected. Do not ask the audio choice again or claim connection before both parties join.':'Browser continuation confirmed. Only the highest-priority permitted helper phone is called; the borrower stays in the browser. Matching saved borrower/helper numbers are allowed. Do not ask the audio choice again or claim connection before both parties join.'};
  }catch(error){await db.execute(sql`UPDATE human_handoffs SET status='unconfirmed',failure_reason='Staff dial request could not be confirmed; do not repeat automatically',updated_at=now() WHERE id=${row.id}`);return {success:false,id:row.id,status:'unconfirmed',message:'The staff call could not be confirmed. No transfer is confirmed; the human review remains saved. Do not redial automatically.'};}
 }
 

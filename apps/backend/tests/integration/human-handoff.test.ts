@@ -66,7 +66,10 @@ test('staff ring is idempotent; acceptance calls the borrower once; both legs mu
  const announced=announcements.length;expect(announcements.at(-1).announceUrl).toContain('connected-announcement');
  await signed(row.id,'conference-status',{...event,CallSid:row.borrower_call_sid});expect(announcements.length).toBe(announced);
  const joinedMessage=await signed(row.id,'connected-announcement',{});expect(await joinedMessage.text()).toContain('automated assistant has left');
+ await signed(row.id,'borrower-status',{CallSid:row.borrower_call_sid,CallStatus:'completed'});expect((await getHandoff(row.id)).status).toBe('connected');
  await signed(row.id,'conference-status',{...event,StatusCallbackEvent:'conference-end',CallSid:row.borrower_call_sid});expect((await getHandoff(row.id)).status).toBe('completed');
+ await signed(row.id,'borrower-status',{CallSid:row.borrower_call_sid,CallStatus:'completed'});await signed(row.id,'conference-status',{...event,StatusCallbackEvent:'participant-leave',CallSid:row.human_call_sid});expect((await getHandoff(row.id)).status).toBe('completed');expect((await getHandoff(row.id)).failure_reason).toBeNull();
+ await db.execute(sql`UPDATE human_handoffs SET status='connecting' WHERE id=${row.id}`);await signed(row.id,'borrower-status',{CallSid:row.borrower_call_sid,CallStatus:'completed'});expect((await getHandoff(row.id)).status).toBe('completed');
 });
 test('decline and no answer do not dial the borrower or claim connection',async()=>{
  for(const action of ['decline','no-answer']){const s=await makeSession(),before=created.length;const result=await startHumanHandoff(s.id,'HUMAN_REQUESTED','Fixture',undefined,true);const row=await getHandoff(result.id!);await signed(row.id,action==='decline'?'accept':'staff-status',{CallSid:row.human_call_sid,...(action==='decline'?{Digits:'2'}:{CallStatus:'no-answer'})});expect(created.length).toBe(before+1);expect(['declined','unavailable']).toContain((await getHandoff(row.id)).status);}
@@ -270,3 +273,5 @@ test('three unspecified deferrals replace old retry plans, deduplicate replay, a
   expect((await db.query.humanEscalations.findFirst({where:(h,{eq})=>eq(h.id,review!.id)}))?.status).toBe('pending');
  }finally{await db.update(phoneNumbers).set({isVerified:false}).where(eq(phoneNumbers.id,phone.id));}
 });
+
+test('private briefing includes only the controlled reported hardship subtype',()=>{const text=staffBriefing('Hetvi Purohit','HARDSHIP','Borrower lost her job. private account 99999');expect(text).toContain('Hetvi Purohit');expect(text).toContain('reported job loss');expect(text).not.toContain('99999');expect(text).toContain('Press 1');});

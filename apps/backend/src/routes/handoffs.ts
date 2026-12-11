@@ -78,7 +78,7 @@ handoffWebhooks.post('/:id/:action',async c=>{
    if(body.CallSid===row.borrower_call_sid)await db.execute(sql`UPDATE human_handoffs SET borrower_joined_at=coalesce(borrower_joined_at,now()),conference_sid=${String(body.ConferenceSid)},updated_at=now() WHERE id=${id}`);
    const fresh=await getHandoff(id);if(fresh.human_joined_at&&fresh.borrower_joined_at){const connected=await db.execute(sql`UPDATE human_handoffs SET status='connected',updated_at=now() WHERE id=${id} AND status IN ('accepted','connecting') RETURNING id`);if(connected.length){await db.update(humanEscalations).set({status:'in_progress',updatedAt:new Date()}).where(eq(humanEscalations.id,row.escalation_id));try{await handoffClient().conferences(String(body.ConferenceSid)).update({announceUrl:handoffUrl(id,'connected-announcement'),announceMethod:'POST'});}catch{await db.execute(sql`UPDATE human_handoffs SET failure_reason='Participants connected; the joining announcement could not be confirmed',updated_at=now() WHERE id=${id} AND status='connected'`);}}}
   }
-  if(event==='conference-end'||event==='participant-leave')await db.execute(sql`UPDATE human_handoffs SET status=CASE WHEN status='connected' THEN 'completed' ELSE 'failed' END,updated_at=now() WHERE id=${id}`);
+  if(event==='conference-end'||event==='participant-leave')await db.execute(sql`UPDATE human_handoffs SET status=CASE WHEN status='connected' OR human_joined_at IS NOT NULL AND borrower_joined_at IS NOT NULL THEN 'completed' ELSE 'failed' END,failure_reason=CASE WHEN human_joined_at IS NOT NULL AND borrower_joined_at IS NOT NULL THEN NULL ELSE failure_reason END,updated_at=now() WHERE id=${id} AND status NOT IN ('completed','cancelled','failed','declined','unavailable')`);
   return c.text('OK');
  }
  if(action==='borrower-connect'||action==='borrower-status'){
@@ -96,7 +96,7 @@ handoffWebhooks.post('/:id/:action',async c=>{
    if(!['accepted','connecting','connected'].includes(row.status)||!phone?.isActive||phone.dnc||stops.some(d=>['account','both'].includes(d.scope)||d.phoneNumberId===phone.id)){response.hangup();return c.body(response.toString(),200,{'Content-Type':'text/xml'});}
    return c.body(conferenceXml(id,'borrower'),200,{'Content-Type':'text/xml'});
   }
-  if(['busy','no-answer','failed','canceled','completed'].includes(body.CallStatus)&&!['connected','completed','cancelled'].includes(row.status)){await db.execute(sql`UPDATE human_handoffs SET status='failed',failure_reason='Borrower audio leg did not connect',updated_at=now() WHERE id=${id}`);if(row.human_call_sid)await handoffClient().calls(row.human_call_sid).update({status:'completed'}).catch(()=>{});}return c.text('OK');
+  if(['busy','no-answer','failed','canceled','completed'].includes(body.CallStatus)&&!['connected','completed','cancelled'].includes(row.status)){const changed=await db.execute(sql`UPDATE human_handoffs SET status=CASE WHEN human_joined_at IS NOT NULL AND borrower_joined_at IS NOT NULL THEN 'completed' ELSE 'failed' END,failure_reason=CASE WHEN human_joined_at IS NOT NULL AND borrower_joined_at IS NOT NULL THEN NULL ELSE 'Borrower audio leg did not connect' END,updated_at=now() WHERE id=${id} AND status NOT IN ('connected','completed','cancelled') RETURNING status`);if(changed[0]?.status==='failed'&&row.human_call_sid)await handoffClient().calls(row.human_call_sid).update({status:'completed'}).catch(()=>{});}return c.text('OK');
  }
  if(!row.human_call_sid&&['offer','staff-status'].includes(action)){const contact=await db.query.qaEscalationRecipients.findFirst({where:(r,{eq})=>eq(r.id,row.contact_id)});if(body.To!==contact?.phoneE164||body.From!==config.TWILIO_VOICE_NUMBER)return c.text('Call target mismatch',403);await db.execute(sql`UPDATE human_handoffs SET human_call_sid=${String(body.CallSid)} WHERE id=${id} AND human_call_sid IS NULL`);row.human_call_sid=String(body.CallSid);}
  if(row.human_call_sid&&body.CallSid!==row.human_call_sid)return c.text('Call mismatch',403);
@@ -106,7 +106,7 @@ handoffWebhooks.post('/:id/:action',async c=>{
   const session=await db.query.conversationSessions.findFirst({where:(s,{eq})=>eq(s.id,row.conversation_session_id)});
   const borrower=session?.borrowerId?await db.query.borrowers.findFirst({where:(b,{eq})=>eq(b.id,session.borrowerId!)}):null;
   const review=await db.query.humanEscalations.findFirst({where:(e,{eq})=>eq(e.id,row.escalation_id)});
-  gather.say(staffBriefing(borrower?[borrower.firstName,borrower.lastName].filter(Boolean).join(' '):'',review?.reason||'HUMAN_REQUESTED'));
+  gather.say(staffBriefing(borrower?[borrower.firstName,borrower.lastName].filter(Boolean).join(' '):'',review?.reason||'HUMAN_REQUESTED',review?.notes||''));
   response.hangup();
  }
  if(action==='accept'){
